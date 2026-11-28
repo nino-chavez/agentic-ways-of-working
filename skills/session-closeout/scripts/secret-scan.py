@@ -43,6 +43,11 @@ SECRET_NAME = r"[A-Z][A-Z0-9_]*?(?:(?:TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL)[A
 # config ("API_KEY": "value"); the one before the value covers export X="value".
 ASSIGN = re.compile(rf"(?<![A-Za-z0-9_])({SECRET_NAME})[\"']?[ \t]*[=:][ \t]*[\"']?([^\s\"'\\,;)}}\]`]+)")
 BEARER = re.compile(r"Bearer[ \t]+([A-Za-z0-9._~+/=-]+)")
+# This script's own report line, "bearer Authorization: Bearer  <file> line N": the file
+# name is token-shaped, so without this a rerun reads the last report back from the
+# transcript as a new finding (2026-11-28). Only that exact shape is skipped: two spaces
+# after Bearer (the report's column gap), then a file name, then " line N".
+OWN_REPORT = re.compile(r"Bearer  [A-Za-z0-9._~+/=-]+ line \d")
 # A password a person typed or pasted (PW: x, password = x, Pwd=x;), which is too short
 # for token_shaped. Only a standalone label: DB_PASSWORD belongs to ASSIGN, and ?pwd= in
 # a meeting link is a URL parameter.
@@ -202,7 +207,7 @@ def scan(files: list[Path], main_file: Path) -> tuple[list[tuple[str, str, Path,
                     if not PUBLIC_NAME.search(m.group(1)) and token_shaped(m.group(2)):
                         add("assign", m.group(1), path, n)
                 for m in BEARER.finditer(line):
-                    if token_shaped(m.group(1)):
+                    if token_shaped(m.group(1)) and not OWN_REPORT.match(line, m.start()):
                         add("bearer", "Authorization: Bearer", path, n)
                 for m in PASSWORD.finditer(line) if text else ():
                     if password_shaped(m.group(2)):

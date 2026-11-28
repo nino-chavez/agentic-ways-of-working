@@ -36,7 +36,7 @@ Keep what should survive the task without treating the full transcript as perman
    - Any other finding: it was rotated, or it is not a credential (a test fixture, a public client key, documentation). Say which. Otherwise treat it like `live`.
 5. Prefer an existing source of truth over a new recap file. Update it only when the task already authorized the underlying change. Never manufacture human approval, readiness, or evidence.
 6. Save a reusable recipe only when another task is likely to benefit. Use the project's documented memory command or knowledge store. If `~/.config/session-closeout/recipe-store.md` exists, it names this machine's store for each harness; follow it. Keep the entry short, sourced, and free of raw private text. If no durable recipe exists, save none.
-7. Confirm the transcript has been queued or ingested by the configured lifecycle hook. Do not perform mining inside the hook; the hook should enqueue identity and return quickly.
+7. Check that a lifecycle hook will queue this transcript, but do not wait for it. The hook runs when the session ends, after the receipt, so it cannot be confirmed here. Read the harness's hook configuration (in Claude Code and Codex, a `SessionEnd` hook), and in the receipt say the transcript is queued at session end. If no hook is configured, list that under Still open. Do not perform mining inside the hook; the hook should enqueue identity and return quickly.
 8. Do not archive or delete the task. Give the operator the receipt and let them take the irreversible action.
 
 ## Required receipt

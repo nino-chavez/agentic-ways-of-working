@@ -80,6 +80,42 @@ class SecretScanTest(unittest.TestCase):
         for value in (prefix_key, assigned, bearer, side_key):
             self.assertNotIn(value[-12:], r.stdout)
 
+    def test_its_own_bearer_finding_is_not_a_new_finding(self):
+        # 2026-11-28: the scan prints "bearer Authorization: Bearer  <file> line N", and
+        # the file name is token-shaped. Each rerun read the last run's output back
+        # from the transcript and reported it as a new bearer finding.
+        bearer = rand(48)
+        self.write("s1", f"curl -H 'Authorization: Bearer {bearer}' https://x.test")
+        side = self.project / "s1" / "subagents"
+        side.mkdir(parents=True)
+        (side / "agent-a94c9fa5fcf292396.jsonl").write_text(line(f"Authorization: Bearer {rand(48)}"))
+        first = self.run_scan("--session-id", "s1")
+        self.assertEqual(first.returncode, 1, first.stdout)
+        self.assertIn("subagents/agent-a94c9fa5fcf292396.jsonl line 1", first.stdout)
+        # The next session holds that output as a tool result, then quotes a finding in prose.
+        quoted = [l.strip() for l in first.stdout.splitlines() if l.strip().startswith("bearer")][0]
+        self.write("s2", first.stdout, f"The scan reported `{quoted}`; it is spec text.")
+        r = self.run_scan("--session-id", "s2")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("SECRET_SCAN_CLEAN", r.stdout)
+
+    def test_bearer_token_beside_its_scan_output_is_still_caught(self):
+        out = "  bearer Authorization: Bearer  s1.jsonl line 3"
+        bearer = rand(48)
+        self.write("s3", f"{out}\nthen: curl -H 'Authorization: Bearer {bearer}' https://x.test")
+        r = self.run_scan("--session-id", "s3")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("s3.jsonl line 1", r.stdout)
+        self.assertNotIn(bearer[-12:], r.stdout)
+
+    def test_real_token_followed_by_line_text_is_still_caught(self):
+        # Only the report's exact shape is skipped; one space and " line N" is a real header.
+        bearer = rand(48)
+        self.write("s6", f"error: Authorization: Bearer {bearer} line 4 of the config")
+        r = self.run_scan("--session-id", "s6")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("bearer", r.stdout)
+
     def test_provider_shapes_added_to_the_shared_list(self):
         # 2026-11-19: the hook's PATTERNS block gained these shapes, and this
         # scanner reads the same block. Python must read each entry as grep does.
