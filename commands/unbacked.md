@@ -9,7 +9,8 @@ Check whether each extension this session can load is backed by version control.
 An extension here is a skill (a task-specific instruction file), a custom command, a hook (a script
 that runs automatically on an event), or an agent definition. An unbacked one is present and loadable
 right now. It would be gone, with no error, no log entry and nothing to `git diff`, if the file were
-lost, the machine changed, or a careless `git clean` ran.
+lost, the machine changed, or a careless `git clean` ran. Sometimes only a link is unbacked: the
+content is safe in a repository, and what would be lost is the name a session finds it under.
 
 Claude Code's built-in `/doctor` reports which extensions go unused and what they cost. It does not
 report whether they are backed up. This command checks only that, so run it beside `/doctor`, not in
@@ -32,8 +33,8 @@ place of it.
 
 Build one list covering both scopes.
 
-- **User scope:** each `~/.claude/skills/<name>/SKILL.md`, each file in `~/.claude/commands/`, each
-  file in `~/.claude/agents/`, and each script file named in a hook command in
+- **User scope:** each skill folder `~/.claude/skills/<name>/`, each file in `~/.claude/commands/`,
+  each file in `~/.claude/agents/`, and each script file named in a hook command in
   `~/.claude/settings.json`.
 - **Project scope:** the same three folders under the project's `.claude/`, and each script file
   named in a hook command in the project's `.claude/settings.json` or `.claude/settings.local.json`.
@@ -57,14 +58,17 @@ For each path:
 5. A link to a folder counts once, as that one link. Judge each file reached through it by its own
    entry in the repository the folder lives in. Do not mark those files Pointer untracked because
    the folder link above them is.
-6. When links chain, the last target decides the content. One untracked link anywhere in the chain
-   makes the wiring untracked.
-7. A skill is a folder. Judge it by its `SKILL.md`, and note any other file in the folder that git
-   does not track.
+6. A chain is a link that points at another link. The last target decides the content, and one
+   untracked link anywhere in the chain makes the wiring untracked. A folder link above a file is
+   not part of that file's chain; rule 5 covers it.
+7. A skill is a folder, and its content is every file in that folder. Leave out generated files
+   such as `__pycache__` and `.DS_Store`. If any remaining file has no tracked copy, the whole skill
+   takes that file's state, and its row names the files.
 
 Then give each extension one state. Decide the content first, the wiring second.
 
-**Content.** Find the real file: the path itself, or the last target if the path is a link.
+**Content.** Find the real file: the path itself, or the last target if the path is a link. For a
+skill, apply this to each file in its folder, and let the worst result stand.
 
 - Git tracks the real file: the content is safe. Go on to the wiring.
 - The real file is inside a git working tree, but git does not track it (never added, or ignored).
@@ -75,10 +79,10 @@ Then give each extension one state. Decide the content first, the wiring second.
 
 **Wiring.** This applies only when the content is safe.
 
-- The path is a plain file, or a link that git tracks: the state is **Tracked**.
-- The path is a link that git does not track: the state is **Pointer untracked**. Either it was
-  never `git add`ed, or it sits in a folder outside every git working tree, such as a `~/.claude`
-  that is not under git. Judge the wiring, not only the target.
+- The path is a plain file, or every link in its chain is tracked: the state is **Tracked**.
+- Any link in the chain is untracked: the state is **Pointer untracked**. Either the link was never
+  `git add`ed, or it sits in a folder outside every git working tree, such as a `~/.claude` that is
+  not under git. Judge the wiring, not only the target.
 
 Every state except Tracked counts as unbacked. Use these state names as written.
 
@@ -87,7 +91,8 @@ the content has no copy. In **Pointer untracked** the content is safe and only t
 risk: the name under which a session finds it.
 
 A link whose target does not exist is a broken link. The session cannot load it, so it is not in
-the list and has no state. Mention each one in a line under the table: that loss already happened.
+the list and has no state. Name each one in its own line of the report, whether or not anything
+else is unbacked: that loss already happened.
 
 ## Step 3: add usage
 
@@ -105,10 +110,12 @@ If `/doctor` already ran in this session, use its usage findings in place of the
 Lead with content at risk: how many extensions were checked, how many have no copy anywhere, and
 how many of those are in use. Then say, as a separate number, how many have only their wiring at
 risk. Never add the two into one headline figure. Build the tables first, and take every number in
-the lead from their rows. Then list only the unbacked ones in a table: name,
-kind, scope, state, usage, and the recommended action. Give the tracked ones as a count.
+the lead from their rows.
 
-Order the table by what is at stake:
+List only the unbacked ones in the tables: name, kind, scope, state, usage, and the recommended
+action. Give the tracked ones as a count.
+
+Order the rows by what is at stake:
 
 1. **Content at risk and used.** The top commit candidates: something relied on, with no way to
    recover it.
@@ -122,7 +129,7 @@ folder links in a `~/.claude` that is not under git are one row.
 A tracked script that creates a link does not make the link tracked. Keep the state Pointer
 untracked, count it under wiring only, and name the script in its row as what rebuilds it.
 
-If nothing is unbacked, say so in one line and stop.
+If nothing is unbacked and no link is broken, say so in one line and stop.
 
 ## What to propose
 
@@ -130,7 +137,8 @@ Ask one question that covers every proposal. Offer "Back up the used ones (recom
 pick" and "Change nothing". Apply only what the answer covers.
 
 - **A user-scope item inside a git working tree:** propose `git add` for it, then the commit after
-  confirmation.
+  confirmation. For a link in the Target untracked state, the file to add is its target, in the
+  repository that holds the target.
 - **A real file at user scope, outside any git working tree:** there is nothing to add it to. Say
   so, and name the two usual fixes: move the file into a repository the person already keeps and
   link it back, or put `~/.claude` under git. Do not create a repository or move a file unless asked.
@@ -140,7 +148,8 @@ pick" and "Change nothing". Apply only what the answer covers.
   link, name the script and say the wiring can be rebuilt from it.
 - **A project-scope item in a checked-in location:** leave it as an ordinary working-tree change.
   The person reviews and commits it. Never commit it yourself.
-- **Removing an unused item:** nothing else holds a copy, so removal cannot be undone from git. Move
-  the file to the system trash where one exists, not a permanent delete, and say where it went.
+- **Removing an unused item whose content is at risk:** nothing else holds a copy, so removal cannot
+  be undone from git. Move the file to the system trash where one exists, not a permanent delete,
+  and say where it went. Removing an unused link whose target is tracked loses only the link.
 
 After applying, run steps 1 and 2 again for the items you changed and report their new state.
