@@ -1,0 +1,310 @@
+#!/usr/bin/env python3
+"""seen — have we looked at this outside source before, and what did we do about it?
+
+One row per outside source handed to an agent to learn from or to judge: a video, a
+repository, a post, an article. Without a list, the work of judging a source is done
+and nothing ties the result back to the link, so the same talk gets judged twice.
+
+  seen <link-or-words>...   Look up. A link matches the same video, repo or page however
+                            it was written (youtu.be, www., share parameters). Other
+                            words search every column, and all of them must match.
+                            Exit 0 if found, 1 if not.
+                            --tsv prints matching rows as stored.
+  seen add --url U --title "what it is" --verdict adopt|skip|open \\
+       --changed "what changed here, with PR refs; or: nothing, and why" \\
+       --detail "where the reasoning lives: a note's name, a doc path or a session id"
+  seen publish              Retry publishing and prune the spool. Run it after a pull.
+  seen hook                 Prompt hook for Claude Code and Codex (JSON on stdin).
+
+Verdicts answer one question, what we did about it:
+  adopt    at least one change landed here because of this source
+  skip     it was assessed and nothing changed because of it
+  open     it was assessed; a follow-up is named but not done, or the decision is not made
+  unknown  rows you backfill by hand only: the record shows a look, not what was decided
+
+A second look at the same source is a new row. The log is append-only. Each row has
+seven tab-separated cells: date, url, title, verdict, changed, detail, by. `by` is
+filled in as <tool>/<login name>@<host name>.
+
+Where rows go. `seen` needs `correction-log` beside it and borrows its machinery
+without copying it: a spool on this machine (~/.local/state/seen/pending.tsv) and, with
+a record repository set, one self-merging pull request per batch of new rows. See
+`correction-log --help` for how that works, what it needs and what leaves the machine.
+With no repository set, the spool is the record. A lookup reads the tracked record and
+the spool, so a row added on this machine is found on this machine at once. In either
+file a line starting with # and the header line (it starts with `date`) are skipped, and
+a row with fewer than seven cells is padded, not dropped.
+
+Settings are `key = value` lines in ~/.config/seen/config, or in the file $SEEN_CONFIG
+names. All are optional:
+  repo = ~/notes             The git checkout that holds the record. $SEEN_REPO overrides it.
+  record = sources-seen.tsv  The record's path inside that checkout. This is the default.
+  merge = merge              How the pull request merges: merge, squash or rebase.
+  own = github.com/your-name/   A link containing this text is your own work, not a source
+                             to judge, and the hook stays quiet about it. Repeat the line
+                             for each one. Local addresses, deploy previews and a few
+                             consoles are built in (OWN below).
+
+The hook never blocks and never asks. It adds context only: the earlier rows when a link
+in the prompt has any, or a one-line reminder to record the result when the prompt hands
+over a new outside link to judge. "Judge" is a word list (INTENT below) or a prompt that
+is little more than the link; edit the list to fit how you ask. Wire it as a
+UserPromptSubmit command, `seen hook`. Off switch: ~/.local/state/seen/hook.off.
+One caution: Claude Code blocks a prompt when a prompt hook exits with code 2, and
+`python3 <path>` exits 2 when the file at <path> is missing. A broken link to this
+script therefore stops every prompt until the link is fixed.
+"""
+import argparse, datetime, getpass, importlib.machinery, importlib.util, json, os, pathlib, re, socket, sys
+from urllib.parse import parse_qsl, urlencode, urlsplit
+
+HOME = pathlib.Path.home()
+STATE = HOME / ".local/state/seen"
+SPOOL = STATE / "pending.tsv"
+OFF_SWITCH = STATE / "hook.off"
+COLUMNS = ("date", "url", "title", "verdict", "changed", "detail", "by")
+VERDICTS = ("adopt", "skip", "open", "unknown")
+ADDABLE = ("adopt", "skip", "open")  # `unknown` is for rows backfilled by hand
+
+URL_RE = re.compile(r"https?://[^\s<>\"'`\]\)\}]+")
+TRAILING = ".,;:!?)>]}\"'"
+# Share and campaign parameters. Anything else in a query string may name the page.
+TRACKING = re.compile(r"^(utm_\w+|fbclid|gclid|igshid|mc_cid|mc_eid|ref_src|si)$")
+GITHUB_NOT_OWNERS = {"orgs", "topics", "search", "marketplace", "settings", "features", "sponsors", "apps"}
+MAX_PROMPT_CHARS = 20000
+MAX_LINKS = 6
+# A new outside link earns the "record it" reminder only when the prompt asks to judge or
+# learn from it, or is little more than the link.
+INTENT = re.compile(
+    r"\b(orient\w*|adopt\w*|adapt\w*|borrow\w*|steal|harvest\w*|learn\w*|incorporat\w*|takeaways?|legit|"
+    r"worth|useful|inspir\w*|evaluat\w*|assess\w*|compar\w*|tips|gotchas|research\w*|review\w*|"
+    r"thoughts on|what do you think|watch|what can we|should we)\b", re.I)
+# Links that are the work itself, not something to judge: local addresses, deploy previews
+# and consoles. Your own repositories and sites go in the `own` setting.
+OWN = re.compile(
+    r"(localhost|127\.0\.0\.1|0\.0\.0\.0|\.local[:/]|claude\.ai/|supabase\.co|dash\.cloudflare\.com|pages\.dev|"
+    r"workers\.dev|vercel\.app|docs\.google\.com|drive\.google\.com|mail\.google\.com)", re.I)
+
+_core = None
+_own: list[str] = []  # the `own` setting, lower-cased
+
+
+def source_key(url: str) -> str | None:
+    """The identity of what a link points at, so two spellings of one source match.
+    None when the text is not a link to a host."""
+    u = url.strip().rstrip(TRAILING)
+    if "://" not in u:
+        u = "https://" + u
+    try:
+        parts = urlsplit(u)
+        host = (parts.hostname or "").lower()
+    except ValueError:
+        return None
+    for prefix in ("www.", "m.", "mobile.", "music.", "old."):
+        if host.startswith(prefix):
+            host = host[len(prefix):]
+    if "." not in host:
+        return None
+    path = re.sub(r"/+$", "", parts.path)
+    query = dict(parse_qsl(parts.query))
+    seg = [s for s in path.split("/") if s]
+    if host in ("youtube.com", "youtube-nocookie.com"):
+        if query.get("v"):
+            return "youtube:" + query["v"]
+        if len(seg) >= 2 and seg[0] in ("shorts", "live", "embed", "v"):
+            return "youtube:" + seg[1]
+        if query.get("list"):
+            return "youtube-list:" + query["list"]
+        return "youtube.com" + path
+    if host == "youtu.be":
+        return "youtube:" + seg[0] if seg else None
+    if host == "github.com":
+        if len(seg) >= 2 and seg[0].lower() not in GITHUB_NOT_OWNERS:
+            return f"github:{seg[0].lower()}/{seg[1].removesuffix('.git').lower()}"
+        return "github.com" + path.lower()
+    if host == "gist.github.com":
+        return "gist:" + seg[-1] if seg else None
+    if host in ("x.com", "twitter.com"):
+        m = re.search(r"/status(?:es)?/(\d+)", path)
+        return "x:" + m.group(1) if m else "x.com" + path.lower()
+    if host == "news.ycombinator.com" and query.get("id"):
+        return "hn:" + query["id"]
+    kept = sorted((k, v) for k, v in query.items() if not TRACKING.match(k))
+    return host + path + ("?" + urlencode(kept) if kept else "")
+
+
+def looks_like_link(text: str) -> bool:
+    return bool(re.match(r"^(https?://|(www\.)?[\w-]+(\.[\w-]+)+/)", text.strip(), re.I))
+
+
+def core():
+    """correction-log's settings reader and spool-and-publish machinery, pointed at this
+    record. Loaded once, on first use."""
+    global _core, _own
+    if _core is None:
+        path = pathlib.Path(__file__).resolve().parent / "correction-log"
+        loader = importlib.machinery.SourceFileLoader("seen_publish_core", str(path))
+        spec = importlib.util.spec_from_loader(loader.name, loader)
+        module = importlib.util.module_from_spec(spec)
+        loader.exec_module(module)
+        s = module.read_settings(module.config_file("SEEN_CONFIG", "seen"))
+        module.configure(repo=os.environ.get("SEEN_REPO") or module.setting(s, "repo"),
+                         record_path=module.setting(s, "record", "sources-seen.tsv"), state_dir=STATE,
+                         label="sources-seen", tool="seen", merge=module.setting(s, "merge", "merge"))
+        _own = [v.lower() for v in s.get("own", [])]
+        _core = module
+    return _core
+
+
+def is_own(url: str) -> bool:
+    core()  # reads the `own` setting
+    low = url.lower()
+    return bool(OWN.search(url)) or any(text in low for text in _own)
+
+
+def parse(text: str) -> list[dict]:
+    """Rows as dicts. A short row is padded, not dropped: a dropped row would read as
+    "never seen"."""
+    rows = []
+    for line in text.splitlines():
+        if not line.strip() or line.startswith(("#", "date\t")):
+            continue
+        cells = line.split("\t")
+        cells += [""] * (len(COLUMNS) - len(cells))
+        row = dict(zip(COLUMNS, cells))
+        row["key"] = source_key(row["url"]) or row["url"]
+        rows.append(row)
+    return rows
+
+
+def all_rows() -> list[dict]:
+    c = core()
+    seen_lines, rows = set(), []
+    for row in parse(c.read(c.RECORD)) + parse(c.read(SPOOL)):
+        line = "\t".join(row[col] for col in COLUMNS)
+        if line not in seen_lines:
+            seen_lines.add(line)
+            rows.append(row)
+    return sorted(rows, key=lambda r: r["date"])
+
+
+def show(row: dict) -> str:
+    return (f"{row['date']}  {row['verdict']:<7}  {row['title']}\n"
+            f"            {row['url']}\n"
+            f"            changed: {row['changed']}\n"
+            f"            detail: {row['detail']}  (by {row['by']})")
+
+
+def lookup(args: list[str], as_tsv: bool = False) -> int:
+    rows = all_rows()
+    keys = {source_key(a) for a in args if looks_like_link(a)} - {None}
+    words = [a.lower() for a in args if not looks_like_link(a)]
+    hits = []
+    for row in rows:
+        hay = " ".join(row[c] for c in COLUMNS).lower()
+        if row["key"] in keys or (words and all(w in hay for w in words)):
+            hits.append(row)
+    for row in hits:
+        print("\t".join(row[c] for c in COLUMNS) if as_tsv else show(row))
+    if not hits:
+        print("not in the log: " + " ".join(args))
+    return 0 if hits else 1
+
+
+def default_by() -> str:
+    env = os.environ
+    harness = "claude" if env.get("CLAUDECODE") or env.get("CLAUDE_CODE_ENTRYPOINT") else \
+        "codex" if any(k.startswith("CODEX_") for k in env) else "shell"
+    return f"{harness}/{getpass.getuser()}@{socket.gethostname().split('.')[0]}"
+
+
+def add(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(prog="seen add", description="Record one look at an outside source.")
+    ap.add_argument("--url", required=True)
+    ap.add_argument("--title", required=True, help="what it is, e.g. the talk's title and speaker")
+    ap.add_argument("--verdict", required=True, choices=ADDABLE)
+    ap.add_argument("--changed", required=True, help="what changed here, with PR refs; or: nothing, and why")
+    ap.add_argument("--detail", required=True, help="where the reasoning lives: a note's name, doc path, session id")
+    ap.add_argument("--date", default=datetime.date.today().isoformat())
+    ap.add_argument("--by", default=default_by())
+    a = vars(ap.parse_args(argv))
+    row = [" ".join(str(a[c]).split()) for c in COLUMNS]  # collapses tabs and newlines
+    if any(not c for c in row):
+        print("seen: every field needs a value", file=sys.stderr); return 2
+    try:
+        datetime.date.fromisoformat(a["date"])
+    except ValueError:
+        print("seen: --date must be YYYY-MM-DD", file=sys.stderr); return 2
+    if not re.match(r"^https?://", a["url"]) or not source_key(a["url"]):
+        print("seen: --url must be a full http(s) link", file=sys.stderr); return 2
+    line = "\t".join(row)
+    c = core()
+    try:
+        added = c.spool([line])
+    except c.PublishError as e:
+        print(f"seen: {e}", file=sys.stderr); return 1
+    print(line if added else "already recorded")
+    return c.try_publish()
+
+
+def hook() -> int:
+    """UserPromptSubmit: context only. Any failure is silent, and the prompt goes through."""
+    try:
+        if OFF_SWITCH.exists():
+            return 0
+        payload = json.load(sys.stdin)
+        prompt = payload.get("prompt") or payload.get("user_message") or ""
+        if not isinstance(prompt, str) or "http" not in prompt or len(prompt) > MAX_PROMPT_CHARS:
+            return 0
+        links = {}
+        for raw in URL_RE.findall(prompt):
+            url = raw.rstrip(TRAILING)
+            key = source_key(url)
+            if key and key not in links:
+                links[key] = url
+        if not links:
+            return 0
+        rows = all_rows()
+        words = URL_RE.sub(" ", prompt).strip()
+        asks = bool(INTENT.search(words)) or len(words) < 25
+        lines = []
+        for key, url in list(links.items())[:MAX_LINKS]:
+            earlier = [r for r in rows if r["key"] == key]
+            if earlier:
+                lines.append(f"Looked at before (sources-seen log): {url}")
+                lines += [f"  {r['date']} {r['verdict']}: {r['title']}. Changed: {r['changed']}. Detail: {r['detail']}."
+                          for r in earlier[-3:]]
+            elif asks and not is_own(url):
+                lines.append(f"Not in the sources-seen log: {url}")
+        if not lines:
+            return 0
+        if any(l.startswith("Looked at before") for l in lines):
+            lines.append("Read the earlier detail before judging it again, and tell the user it was looked at before.")
+        lines.append("If this turn judges an outside source, record the result before the task closes: "
+                     'seen add --url <link> --title "<what it is>" --verdict adopt|skip|open '
+                     '--changed "<what changed, with PR refs; or: nothing, and why>" '
+                     '--detail "<note name, doc path or session id>". '
+                     "A second look is a new row. Do not stop to ask first; if the link is not something being judged, ignore this.")
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit",
+                                                 "additionalContext": "\n".join(lines)}}))
+    except Exception:
+        pass
+    return 0
+
+
+def main() -> int:
+    argv = sys.argv[1:]
+    if argv[:1] == ["hook"]:
+        return hook()
+    if argv in (["publish"], ["--publish"]):
+        return core().try_publish(asked=True)
+    if argv[:1] == ["add"]:
+        return add(argv[1:])
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__)
+        return 0 if argv else 2
+    as_tsv = "--tsv" in argv
+    return lookup([a for a in argv if a != "--tsv"], as_tsv)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

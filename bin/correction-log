@@ -1,0 +1,393 @@
+#!/usr/bin/env python3
+"""correction-log — record one correction, and publish it to a repository you choose.
+
+Use it the moment someone corrects WHICH tool, workflow or repository a job should
+use, before carrying on with the task. A correction that stays in the chat is gone by
+the next session.
+
+  correction-log --scope apps/shop --job "what was being done" \\
+    --not "the tool or place that was wrong" --use "the owner: a skill, doc or path" \\
+    --why "one sentence" --source "session id or where it was said"
+
+--scope is a repository path, or * for everything. With `workspace` set, an absolute
+path under it is rewritten relative to it; any other absolute path is refused.
+--use should name where the rule LIVES. If it lives nowhere yet, write it into its
+owner first (a skill, a repository's instructions) and point here at that.
+Prints the row: seven tab-separated cells, the date and then the six fields above.
+
+Where the row goes:
+  1. A spool on this machine, ~/.local/state/correction-log/pending.tsv, written under
+     a lock so two sessions logging at once cannot drop each other's row. With no record
+     repository set, that file is the record and nothing leaves the machine.
+  2. With one set, every spooled row not yet on the remote's default branch is published
+     as ONE commit on the branch corrections/<user>-<host>. The commit is built with git
+     plumbing from the remote's default branch: no checkout, no worktree, and your
+     checkout is never touched. It goes up in a pull request that GitHub merges itself
+     once its checks pass. The pre-commit hook runs over the new rows first, and no hook
+     means no push. Re-runs update the same branch and pull request, rebuilt on the
+     current default branch, so a conflict with another machine's rows heals on the
+     next run.
+  3. A row leaves the spool once your checkout has it (after a pull). A row the default
+     branch has ever carried is never published again, so a row restated or removed
+     there stays that way.
+A publish failure (offline, checks still running) costs nothing: the row stays spooled
+and the next run retries.
+
+  correction-log --publish   Retry publishing and prune the spool. Run it after a pull.
+                             It also moves rows appended by hand to the tracked record,
+                             and left uncommitted, into the spool, then restores the file.
+                             Any other edit to that file is left alone.
+To withdraw a row before it merges, delete its line from the spool and close the
+pull request.
+
+Settings are `key = value` lines in ~/.config/correction-log/config, or in the file
+$CORRECTION_LOG_CONFIG names. All are optional:
+  repo = ~/notes             The git checkout that holds the record. $CORRECTION_LOG_REPO
+                             overrides it. Unset: rows stay on this machine.
+  record = corrections.tsv   The record's path inside that checkout. This is the default.
+  workspace = ~/code         The folder your repositories live under, for --scope.
+  merge = merge              How the pull request merges: merge, squash or rebase.
+
+Publishing needs a GitHub remote named origin, the GitHub CLI signed in, auto-merge
+allowed on the repository, and an executable pre-commit hook in that checkout's hooks
+folder. The tool cannot tell what the hook does, so make it one that scans for secrets
+(git-hooks/pre-commit-secret-scan in this repository is one). If GitHub reports the pull
+request as ready to merge with no passed check on it, it is left open for you to merge.
+What leaves the machine: the rows; your login name and host name, in the branch name,
+the commit message and the pull request title; and the author name and email git is
+set to use, on the commit.
+"""
+import argparse, contextlib, datetime, fcntl, getpass, os, pathlib, re, socket, subprocess, sys, tempfile, time
+
+HOME = pathlib.Path.home()
+GH = os.environ.get("CORRECTION_LOG_GH", "gh")  # tests point this at a stub
+FIELDS = ("scope", "job", "not", "use", "why", "source")
+MERGES = ("merge", "squash", "rebase")
+
+# What an unconfigured correction-log uses. main() and `seen` replace these through configure().
+REPO = None                      # the git checkout that holds the record; None keeps rows on this machine
+RECORD_PATH = "corrections.tsv"  # the record's path inside REPO
+RECORD = None
+STATE = HOME / ".local/state/correction-log"
+SPOOL = STATE / "pending.tsv"
+LABEL = "corrections"    # branch prefix, and the first word of the commit and PR titles
+TOOL = "correction-log"  # the command named in messages
+MERGE = "merge"
+WORKSPACE = None         # the folder --scope paths are relative to
+
+
+def config_file(env_name: str, tool: str) -> pathlib.Path:
+    return pathlib.Path(os.environ.get(env_name) or HOME / ".config" / tool / "config").expanduser()
+
+
+def read_settings(path: pathlib.Path) -> dict[str, list[str]]:
+    """`key = value` lines. A key may repeat. Blank lines, lines starting with # and lines
+    with no = are skipped. A missing file is no settings."""
+    out: dict[str, list[str]] = {}
+    for line in read(path).splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        if value.strip():
+            out.setdefault(key.strip().lower(), []).append(value.strip())
+    return out
+
+
+def setting(settings: dict[str, list[str]], key: str, default: str | None = None) -> str | None:
+    """The last value given for `key`."""
+    return (settings.get(key) or [default])[-1]
+
+
+def configure(*, repo, record_path: str, state_dir, label: str, tool: str, merge: str = "merge") -> None:
+    """Point the spool-and-publish machinery at one append-only record. `seen` loads this
+    file as a module and calls this once, so the publish path (plumbing commit, secret
+    scan, lease push, self-merging PR) has one owner, not two copies."""
+    global REPO, RECORD_PATH, RECORD, STATE, SPOOL, LABEL, TOOL, MERGE
+    REPO = pathlib.Path(repo).expanduser() if repo else None
+    RECORD_PATH = record_path
+    RECORD = REPO / record_path if REPO else None
+    STATE, SPOOL = pathlib.Path(state_dir), pathlib.Path(state_dir) / "pending.tsv"
+    LABEL, TOOL, MERGE = label, tool, merge
+
+
+class PublishError(Exception):
+    pass
+
+
+def normalise_scope(raw: str):
+    """`*`, or a relative repo path with no ./, no trailing slash. A reader matches this
+    string against a repository's path, so `apps/demo/` or an absolute path would never match."""
+    s = " ".join(str(raw).split())
+    if s == "*":
+        return s
+    p = pathlib.Path(s).expanduser()
+    if p.is_absolute():
+        if WORKSPACE is None:
+            return None
+        try:
+            p = p.resolve().relative_to(WORKSPACE.resolve())
+        except ValueError:
+            return None
+    s = p.as_posix().strip("/")
+    while s.startswith("./"):
+        s = s[2:]
+    return s if s and s != "." and not s.startswith("..") else None
+
+
+@contextlib.contextmanager
+def locked(name: str, wait: float = 30):
+    """An exclusive flock on STATE/<name>. Every spool read-modify-write holds `spool.lock`,
+    so two sessions logging at once cannot drop each other's row."""
+    STATE.mkdir(parents=True, exist_ok=True)
+    with open(STATE / name, "a") as fh:
+        deadline = time.monotonic() + wait
+        while True:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() > deadline:
+                    raise PublishError(f"{name} is held by another {TOOL}; rows stay spooled")
+                time.sleep(0.2)
+        yield
+
+
+def rows_in(text: str) -> list[str]:
+    return [l for l in text.splitlines() if l.strip() and not l.startswith(("#", "date\t"))]
+
+
+def read(path) -> str:
+    if path is None:
+        return ""
+    try:
+        return pathlib.Path(path).read_text(errors="ignore")
+    except OSError:
+        return ""
+
+
+def write_spool(rows: list[str]) -> None:
+    """Replace the spool atomically. Caller holds spool.lock."""
+    fd, tmp = tempfile.mkstemp(dir=STATE, prefix=".pending.")
+    with os.fdopen(fd, "w") as fh:
+        fh.write("".join(r + "\n" for r in rows))
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, SPOOL)
+
+
+def spool(new_rows: list[str], tracked: set[str] | None = None) -> list[str]:
+    """Append rows the spool and the tracked file do not already hold. Returns the ones added."""
+    with locked("spool.lock"):
+        have = set(rows_in(read(SPOOL))) | (set(rows_in(read(RECORD))) if tracked is None else tracked)
+        added = [r for r in dict.fromkeys(new_rows) if r not in have]
+        if added:
+            with open(SPOOL, "a") as fh:
+                fh.write("".join(r + "\n" for r in added))
+                fh.flush()
+                os.fsync(fh.fileno())
+        return added
+
+
+def run(cmd: list[str], *, stdin: str = "", env: dict | None = None, check: bool = True, timeout: int = 60):
+    try:
+        r = subprocess.run(cmd, cwd=REPO, input=stdin, capture_output=True, text=True, timeout=timeout,
+                           env={**os.environ, "GIT_TERMINAL_PROMPT": "0", **(env or {})})
+    except (OSError, subprocess.SubprocessError) as e:
+        raise PublishError(f"{cmd[0]} {cmd[1]}: {e}") from e
+    if check and r.returncode:
+        detail = (r.stderr or r.stdout).strip().splitlines()
+        raise PublishError(f"{cmd[0]} {cmd[1]}: {detail[-1] if detail else 'failed'}")
+    return r
+
+
+def git(*args: str, **kw) -> str:
+    return run(["git", *args], **kw).stdout
+
+
+def ever_added(ref: str) -> set[str]:
+    """Every row `ref`'s history ever added to the record, plus what it holds now. A row in this
+    set is never published again, so a row restated or removed on origin stays that way."""
+    log = git("log", ref, "--format=", "-p", "-U0", "--no-color", "--no-ext-diff", "--", RECORD_PATH)
+    added = {l[1:] for l in log.splitlines() if l.startswith("+") and not l.startswith("+++")}
+    return added | set(rows_in(git("show", f"{ref}:{RECORD_PATH}", check=False)))
+
+
+def adopt() -> int:
+    """Move rows appended by hand to the tracked file, and left uncommitted, into the spool
+    and restore the file, so they stop dirtying the checkout. Pure appends only: any other
+    edit to the file is a person's work and is left in place."""
+    if not git("status", "--porcelain=v1", "--", RECORD_PATH).strip():
+        return 0
+    head = git("show", f"HEAD:{RECORD_PATH}").splitlines()
+    work_text = read(RECORD)
+    work = work_text.splitlines()
+    if work[:len(head)] != head:
+        print(f"{RECORD_PATH} has edits that are not appended rows; left in place")
+        return 0
+    extra = rows_in("\n".join(work[len(head):]))
+    spool(extra, tracked=set(rows_in("\n".join(head))))  # durable before the file is restored
+    if read(RECORD) != work_text:
+        raise PublishError(f"{RECORD_PATH} changed while adopting; run again")
+    git("checkout", "HEAD", "--", RECORD_PATH)  # from HEAD: a staged copy would keep the rows
+    if extra:
+        print(f"moved {len(extra)} row(s) from the tracked file into the spool")
+    return len(extra)
+
+
+def prune() -> int:
+    """Drop spooled rows this checkout's HEAD has, now or ever. Not the working file: a row
+    sitting there uncommitted is exactly the row that has not been published."""
+    have = ever_added("HEAD")
+    with locked("spool.lock"):
+        rows = rows_in(read(SPOOL))
+        keep = [r for r in rows if r not in have]
+        if len(keep) != len(rows):
+            write_spool(keep)
+        return len(rows) - len(keep)
+
+
+def branch_name() -> str:
+    """One rolling branch per machine. Two machines may share a host name; the user differs."""
+    host = socket.gethostname().split(".")[0]
+    slug = re.sub(r"[^a-z0-9]+", "-", f"{getpass.getuser()}-{host}".lower()).strip("-")
+    return f"{LABEL}/{slug or 'machine'}"
+
+
+def secret_scan(blob: str) -> None:
+    """Run the pre-commit hook over the new rows. commit-tree runs no hooks, and a key in a
+    row would be on GitHub the moment the branch is pushed, before any hosted scan looks."""
+    hooks = git("config", "--get", "core.hooksPath", check=False).strip()
+    # A relative core.hooksPath is relative to the checkout; joining leaves an absolute one as it is.
+    hook = REPO / pathlib.Path(hooks).expanduser() / "pre-commit" if hooks else REPO / ".git/hooks/pre-commit"
+    if not os.access(hook, os.X_OK):  # fail closed
+        raise PublishError(f"no pre-commit secret hook at {hook}; install one, then run {TOOL} --publish")
+    with tempfile.TemporaryDirectory() as tmp:
+        env = {"GIT_INDEX_FILE": os.path.join(tmp, "index")}
+        git("read-tree", "HEAD", env=env)  # diff --cached is against HEAD: only the record differs
+        git("update-index", "--cacheinfo", f"100644,{blob},{RECORD_PATH}", env=env)
+        r = run([str(hook)], env=env, check=False)
+    if r.returncode:
+        raise PublishError(f"the secret scan flagged a spooled row; edit the spool, then run {TOOL} --publish")
+
+
+def publish() -> None:
+    if not (REPO / ".git").exists():
+        raise PublishError(f"{REPO} is not a git checkout")
+    if MERGE not in MERGES:
+        raise PublishError(f"merge = {MERGE} in the settings; use merge, squash or rebase")
+    adopt()
+    with locked("publish.lock", wait=120):
+        if not rows_in(read(SPOOL)):
+            return
+        git("fetch", "--prune", "--quiet", "origin")
+        base_ref = git("symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD", check=False).strip() or "origin/main"
+        base_branch = base_ref.removeprefix("origin/")
+        base = git("rev-parse", base_ref).strip()
+        pruned = prune()
+        on_origin = ever_added(base)
+        todo = [r for r in rows_in(read(SPOOL)) if r not in on_origin]
+        waiting = len(rows_in(read(SPOOL))) - len(todo)
+        if not todo:
+            if waiting:
+                print(f"{waiting} row(s) on origin; a pull brings them into this checkout")
+            elif pruned:
+                print(f"spool empty: {pruned} row(s) now in this checkout")
+            return
+
+        base_text = git("show", f"{base}:{RECORD_PATH}")
+        new_text = base_text + ("\n" if base_text and not base_text.endswith("\n") else "") + "".join(r + "\n" for r in todo)
+        mode = git("ls-tree", base, "--", RECORD_PATH).split(" ", 1)[0] or "100644"
+        blob = git("hash-object", "-w", "--stdin", stdin=new_text).strip()
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {"GIT_INDEX_FILE": os.path.join(tmp, "index")}
+            git("read-tree", base, env=env)
+            git("update-index", "--cacheinfo", f"{mode},{blob},{RECORD_PATH}", env=env)
+            tree = git("write-tree", env=env).strip()
+        if git("diff-tree", "-r", "--name-only", base, tree).split() != [RECORD_PATH]:
+            raise PublishError("built commit touches more than the record; nothing pushed")
+        secret_scan(blob)
+
+        branch = branch_name()
+        remote = git("rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{branch}", check=False).strip()
+        same = remote and git("rev-parse", f"{remote}^{{tree}}").strip() == tree and \
+            git("rev-parse", f"{remote}^").strip() == base
+        commit = remote if same else git(
+            "commit-tree", tree, "-p", base,
+            stdin=f"{LABEL}: publish {len(todo)} row(s) logged on {branch.split('/', 1)[1]}\n\n"
+                  f"Built by {TOOL} --publish from its machine-local spool.\n").strip()
+        if not same:  # an empty lease means the branch must not exist yet
+            git("push", "--quiet", f"--force-with-lease=refs/heads/{branch}:{remote}", "origin",
+                f"{commit}:refs/heads/{branch}")
+
+        pr = run([GH, "pr", "list", "--head", branch, "--state", "open", "--json", "number", "--jq", ".[0].number"]).stdout.strip()
+        if not pr:
+            url = run([GH, "pr", "create", "--head", branch, "--base", base_branch,
+                       "--title", f"{LABEL}: publish {len(todo)} row(s) from {branch.split('/', 1)[1]}",
+                       "--body", f"Rows `{TOOL}` spooled on one machine, appended to "
+                                 f"`{RECORD_PATH}` unchanged. GitHub merges this once its checks pass; "
+                                 "the spool keeps each row until that machine's checkout has it."]).stdout.strip()
+            pr = url.rstrip("/").rsplit("/", 1)[-1]
+        auto = run([GH, "pr", "merge", pr, "--auto", f"--{MERGE}"], check=False)
+        if auto.returncode:
+            if "clean status" not in (auto.stderr + auto.stdout).lower():
+                raise PublishError(f"PR #{pr}: auto-merge not enabled: {(auto.stderr or auto.stdout).strip()}")
+            # GitHub refuses --auto on a PR it could merge now. That means the checks already passed
+            # only if there are checks: with none required, "clean" arrives before any scan ran.
+            checks = run([GH, "pr", "view", pr, "--json", "statusCheckRollup", "--jq",
+                          "[.statusCheckRollup[] | .conclusion // .state] | join(\" \")"]).stdout.split()
+            if not checks or any(c not in ("SUCCESS", "NEUTRAL", "SKIPPED") for c in checks) or "SUCCESS" not in checks:
+                raise PublishError(f"PR #{pr} is mergeable but its checks have not passed ({' '.join(checks) or 'none'}); not merging")
+            run([GH, "pr", "merge", pr, f"--{MERGE}", "--match-head-commit", commit])
+            print(f"published {len(todo)} row(s): PR #{pr} merged")
+            return
+        print(f"published {len(todo)} row(s): PR #{pr} merges itself once its checks pass")
+
+
+def try_publish(asked: bool = False) -> int:
+    """Publish if a record repository is set. `asked` is the explicit publish command: only
+    that says so when none is set, because with none the spool is the record."""
+    if REPO is None:
+        if asked:
+            print(f"{TOOL}: no record repository is set, so rows stay on this machine in {SPOOL}")
+        return 0
+    try:
+        publish()
+    except PublishError as e:
+        print(f"not published yet, rows stay spooled in {SPOOL}: {e}", file=sys.stderr)
+    return 0
+
+
+def main() -> int:
+    global WORKSPACE
+    s = read_settings(config_file("CORRECTION_LOG_CONFIG", TOOL))
+    configure(repo=os.environ.get("CORRECTION_LOG_REPO") or setting(s, "repo"),
+              record_path=setting(s, "record", RECORD_PATH), state_dir=STATE, label=LABEL, tool=TOOL,
+              merge=setting(s, "merge", MERGE))
+    WORKSPACE = pathlib.Path(setting(s, "workspace")).expanduser() if setting(s, "workspace") else None
+    if sys.argv[1:] == ["--publish"]:
+        return try_publish(asked=True)
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    for f in FIELDS:
+        ap.add_argument(f"--{f}", required=True)
+    ap.add_argument("--date", default=datetime.date.today().isoformat())
+    a = vars(ap.parse_args())
+    a["scope"] = normalise_scope(a["scope"])
+    if a["scope"] is None:
+        where = f"a repo path under {WORKSPACE}" if WORKSPACE else \
+            "a relative repo path (set `workspace` in the settings to accept an absolute one)"
+        print(f"correction-log: --scope must be * or {where}, e.g. apps/shop", file=sys.stderr); return 2
+    row = [a["date"]] + [" ".join(str(a[f]).split()) for f in FIELDS]  # collapses tabs and newlines
+    if any(not c for c in row):
+        print("correction-log: every field needs a value", file=sys.stderr); return 2
+    line = "\t".join(row)
+    try:
+        added = spool([line])
+    except PublishError as e:
+        print(f"correction-log: {e}", file=sys.stderr); return 1
+    print(line if added else "already recorded")
+    return try_publish()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

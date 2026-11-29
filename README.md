@@ -102,6 +102,8 @@ git-hooks/                    Local post-commit Claude review on commits worth r
                               and an opt-in names guard that run before a commit lands
 bin/merge-scan                How many agent pull requests merged with no person touching them
 bin/stop-scan                 How many of your short messages began with a go-ahead, by what caused the stop
+bin/correction-log            One row per correction of which tool, workflow or repository to use
+bin/seen                      One row per outside talk, repository or post judged: adopt, skip or open
 tools/token-audit.py          Measure where your sessions actually spend tokens
 statusline.py                 Context-usage statusline — the /clear signal
 docs/                         Analysis & essays — a working day, token audit, session retention,
@@ -152,6 +154,18 @@ merge-scan --days 30 --samples 5
 
 ```bash
 stop-scan --since 2026-11-01 --samples 3
+```
+
+[`bin/correction-log`](bin/correction-log) writes one row each time you tell an agent it used the wrong tool, workflow or repository: not this, use that, and where the rule lives. With no settings the rows stay in a file on your machine. Point it at a git repository of yours and it publishes each batch of new rows as one pull request that merges itself once its checks pass, without touching your checkout. Its header lists the four settings, what publishing needs, and what leaves the machine.
+
+```bash
+correction-log --scope '*' --job "writing release notes" --not "a hand-written script" --use "the release skill" --why "it already reads the changelog" --source "chat"
+```
+
+[`bin/seen`](bin/seen) keeps one row per outside talk, repository or post you handed an agent to judge: adopt, skip or open, and what changed. `seen <link>` finds an earlier row however the link was written. `seen hook`, wired as a `UserPromptSubmit` command, shows the agent the earlier row when a link comes back and reminds it to record a new one. It needs `correction-log` beside it, and it stores and publishes rows the same way. Its `own` setting lists the links that are your own work, so the hook stays quiet about them.
+
+```bash
+seen https://youtu.be/AbCdEfGhIjK
 ```
 
 ## In practice
