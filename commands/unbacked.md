@@ -54,19 +54,27 @@ For each path:
    repository it points into.
 4. A path outside any git working tree is untracked by definition. Record that; do not report it as
    an error.
+5. A link to a folder counts once, as that one link. Judge each file reached through it by its own
+   entry in the repository the folder lives in. Do not mark those files Pointer untracked because
+   the folder link above them is.
 
 Then give each extension one state:
 
 - **Tracked.** A real file that git tracks, or a tracked link whose target is tracked.
 - **Untracked file.** A real file inside a git working tree that git does not track: never added, or
   ignored.
-- **Pointer untracked.** The link points into a real git checkout, but the link itself was never
-  `git add`ed. The target is safe; the wiring is not. Judge the wiring, not only the target.
+- **Pointer untracked.** A link whose target git tracks, while the link itself is not tracked. It was
+  never `git add`ed, or it sits in a folder outside every git working tree, such as a `~/.claude`
+  that is not under git. Judge the wiring, not only the target.
 - **Target untracked.** The link is tracked, but it resolves to a file its repository does not track.
-- **Outside git.** Neither the path nor its target sits inside a git working tree.
+- **Outside git.** A real file with no git working tree around it, or a link whose target has none.
 
-Every state except Tracked counts as unbacked, and each unbacked extension is one row in the report.
-Use these four state names as written; a link whose target exists is not a broken link.
+Every state except Tracked counts as unbacked. Use these state names as written; a link whose target
+exists is not a broken link.
+
+The states are not equally serious. In **Untracked file**, **Target untracked** and **Outside git**
+the content has no copy. In **Pointer untracked** the content is safe and only the wiring is at
+risk: the name under which a session finds it.
 
 ## Step 3: add usage
 
@@ -81,15 +89,24 @@ If `/doctor` already ran in this session, use its usage findings in place of the
 
 ## Step 4: report
 
-Lead with the totals: how many extensions were checked, how many are unbacked, and how many of those
-are in use. The unbacked total equals the number of rows in the table. Then list only the unbacked ones in a table: name, kind, scope, state, usage, and the
-recommended action. Give the tracked ones as a count.
+Lead with content at risk: how many extensions were checked, how many have no copy anywhere, and
+how many of those are in use. Then say, as a separate number, how many have only their wiring at
+risk. Never add the two into one headline figure. Then list only the unbacked ones in a table: name,
+kind, scope, state, usage, and the recommended action. Give the tracked ones as a count.
 
 Order the table by what is at stake:
 
-1. **Unbacked and used.** The top commit candidates: something relied on, with no way to recover it.
-2. **Unbacked and unused.** The top removal candidates.
-3. **Unbacked, usage unknown.**
+1. **Content at risk and used.** The top commit candidates: something relied on, with no way to
+   recover it.
+2. **Content at risk and unused.** The top removal candidates.
+3. **Content at risk, usage unknown.**
+4. **Wiring only.** Every Pointer untracked link.
+
+When several links share one cause, report them as one row that names the cause and the count. Four
+folder links in a `~/.claude` that is not under git are one row.
+
+A tracked script that creates a link does not make the link tracked. Keep the state Pointer
+untracked, count it under wiring only, and name the script in its row as what rebuilds it.
 
 If nothing is unbacked, say so in one line and stop.
 
@@ -100,9 +117,13 @@ pick" and "Change nothing". Apply only what the answer covers.
 
 - **A user-scope item inside a git working tree:** propose `git add` for it, then the commit after
   confirmation.
-- **A user-scope item outside any git working tree:** there is nothing to add it to. Say so, and
-  name the two usual fixes: move the file into a repository the person already keeps and link it
-  back, or put `~/.claude` under git. Do not create a repository or move a file unless asked.
+- **A real file at user scope, outside any git working tree:** there is nothing to add it to. Say
+  so, and name the two usual fixes: move the file into a repository the person already keeps and
+  link it back, or put `~/.claude` under git. Do not create a repository or move a file unless asked.
+- **A link outside any git working tree whose target is tracked:** the content is already safe, so
+  do not propose moving it. Name what would rebuild the wiring: put the folder that holds the link
+  under git, or keep the link in a tracked install script. If a tracked script already creates this
+  link, name the script and say the wiring can be rebuilt from it.
 - **A project-scope item in a checked-in location:** leave it as an ordinary working-tree change.
   The person reviews and commits it. Never commit it yourself.
 - **Removing an unused item:** nothing else holds a copy, so removal cannot be undone from git. Move
