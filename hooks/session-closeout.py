@@ -60,7 +60,7 @@ def find_blueprint_yml(start: Path) -> Path | None:
     Same walk as blueprint-session-start.py's initiative-root resolution —
     "the current repo root" for a Blueprint consumer is the nearest ancestor
     declaring blueprint.yml, not the git root (a Blueprint initiative need not
-    be its own git repo, e.g. apps/minder's worktrees).
+    be its own git repo, e.g. apps/ios-app's worktrees).
     """
     for d in [start, *start.parents]:
         if (d / "blueprint.yml").is_file():

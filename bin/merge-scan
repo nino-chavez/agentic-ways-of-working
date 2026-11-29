@@ -1,0 +1,405 @@
+#!/usr/bin/env python3
+"""merge-scan — how much agent work ships with no person touching it.
+
+Asks GitHub, read-only, for every pull request opened in a window (default the
+last 30 days) in the repos an owner holds, and sorts each one into:
+
+  merged without a human   merged by the account that opened it or by a bot,
+                           with no review, comment or review-thread reply
+                           from a person
+  needed a human           merged after a person's review, comment or thread, or
+                           merged by another person, or closed without merging
+  still open               neither merged nor closed yet
+
+and then counts, among the merged ones, how many a later merged PR in the
+window reverted (a rate, split by whether a person touched the original), and
+how many a later PR may have fixed forward (a reading list, not a rate; see
+later()).
+
+Which PRs count as agent-opened: every PR a User account opened, less the ones
+bots (dependabot, github-actions) open and the ones a record-keeping tool opens
+by itself (TOOL_PR below; change it to match your own). Where an agent session
+opens and merges its PR under the owner's account, the account cannot tell
+agent from person. Markers name the agent where one exists: a
+"Co-Authored-By: Claude" commit trailer, "Generated with Claude Code" in the
+body, a claude/ or codex/ branch, a Cursor trailer. Codex sessions leave no
+trailer and no body line, so the default counts unmarked PRs as agent PRs too
+and says how many there were. Risk of the default: a PR the owner opened by
+hand counts as agent work (bounded by the unmarked count). Risk of
+--marked-only: every Codex PR on an unprefixed branch is dropped.
+
+What counts as a human touch: a review, comment or thread reply from a User
+account, less three shapes an agent posts under the owner's account: a
+comment addressed to a review bot ("@codex review", with or without a note
+after it), a reply inside a thread a Bot opened, and a "Fixed in <sha>"
+comment. --strict keeps all three; the gap between the two numbers is the agent
+talking to the review bot. The review wrapper GitHub adds to an API reply
+(state COMMENTED, empty body) is never a touch. What remains as "human comment"
+can still be mostly the agent: notes an agent posts under the owner's account.
+And "closed without merge" holds probes an agent closed on purpose ("DO NOT
+MERGE: planted regression"). So the merged-without-a-human share is a floor,
+and review that happens in the chat before the PR exists is invisible here by
+design. Samples (--samples) name the touch, so read some before trusting a
+shift.
+
+Needs the GitHub CLI (`gh`), signed in. It reads and never writes.
+
+Usage:
+  merge-scan [--days N] [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--owner LOGIN ...]
+             [--marked-only] [--strict] [--samples N]
+"""
+import argparse
+import collections
+import datetime as dt
+import json
+import random
+import re
+import subprocess
+import sys
+import time
+
+SEARCH = """
+query($q: String!, $cursor: String) {
+  search(query: $q, type: ISSUE, first: 100, after: $cursor) {
+    issueCount
+    pageInfo { hasNextPage endCursor }
+    nodes { ... on PullRequest {
+      number url title state createdAt mergedAt headRefName body
+      mergeCommit { oid }
+      repository { nameWithOwner }
+      author { __typename login }
+      mergedBy { __typename login }
+      commits(first: 20) { totalCount nodes { commit { oid messageBody } } }
+      reviews(first: 20) { totalCount nodes { author { __typename login } state body } }
+      comments(first: 40) { totalCount nodes { author { __typename login } body } }
+      reviewThreads(first: 20) { totalCount nodes { comments(first: 4) { totalCount nodes { author { __typename login } body } } } }
+    } }
+  }
+}
+"""
+OWNER = """
+query($login: String!) {
+  repositoryOwner(login: $login) {
+    repositories(first: 1, ownerAffiliations: [OWNER], isFork: false, isArchived: false) { totalCount }
+  }
+}
+"""
+SEARCH_CAP = 1000  # GitHub hands back at most 1000 results per search; past that the window is split
+BUCKETS = ("merged without a human", "needed a human", "still open")
+MARKERS = (
+    ("claude", re.compile(r"Co-Authored-By: Claude|Generated with \[?Claude Code", re.I)),
+    ("codex", re.compile(r"Co-Authored-By: (Codex|ChatGPT|OpenAI)", re.I)),
+    ("cursor", re.compile(r"Co-Authored-By: Cursor", re.I)),
+    ("copilot", re.compile(r"Co-Authored-By: (GitHub )?Copilot", re.I)),
+)
+BRANCH = {"claude/": "claude", "codex/": "codex", "cursor/": "cursor", "copilot/": "copilot"}
+TOOL_PR = re.compile(r"Built by correction-log|`correction-log` spooled")
+REVIEW_BOTS = "codex|claude|copilot|coderabbitai|gemini-code-assist|cursor|greptile|sourcery-ai"
+SUMMON = re.compile(rf"^\s*@({REVIEW_BOTS})\b", re.I)  # a comment addressed to a review bot, whatever follows
+TRANSIENT = re.compile(r"HTTP 5\d\d|timed? ?out|reset by peer|temporarily unavailable|unexpected end of JSON input", re.I)
+REVERT_TITLE = re.compile(r"^revert\b", re.I)  # 'Revert "..."' from GitHub's button, or "revert(pages): ..."
+REVERT_COMMIT = re.compile(r"This reverts (?:commit )?([0-9a-f]{7,40})\b")  # the line `git revert` writes, or a hand copy
+# What a revert names: from "revert"/"reverts" to the end of that sentence, so
+# "With this revert, the page is the #564 file again" does not name #564.
+REVERT_CLAUSE = re.compile(r"\breverts?\b(?!,)(.*?)(?:\.\s|\.$|;|$)", re.I)
+# A PR reference: its URL, o/r#N, repo#N or "repo #N" (repo resolved by its short name), or a bare #N in the same repo.
+PR_REF = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/(\d+)|(?:([\w.-]+/[\w.-]+)|([\w.-]+) ?)?#(\d+)\b")
+FIX_WORD = re.compile(r"\b(fix(es|ed)?|hotfix|regression|broke|breakage|repair(s|ed)?|restore[sd]?)\b", re.I)
+FIXED = re.compile(r"^\s*(fixed|addressed|resolved|done|handled|dropped|reverted)\b.*\b[0-9a-f]{7,40}\b", re.I | re.S)
+
+
+def gql(query, variables, tries=4):
+    body = json.dumps({"query": query, "variables": variables})
+    for attempt in range(1, tries + 1):
+        proc = subprocess.run(["gh", "api", "graphql", "--input", "-"], input=body, capture_output=True, text=True)
+        err = (proc.stderr or proc.stdout).strip()
+        if proc.returncode and attempt < tries and TRANSIENT.search(err):
+            time.sleep(2 ** attempt)  # a 502 mid-scan cost a whole two-minute run on 2026-10-21
+            continue
+        if proc.returncode:
+            sys.exit(f"merge-scan: gh api graphql failed: {err[:400]}")
+        data = json.loads(proc.stdout)
+        if data.get("errors"):
+            sys.exit(f"merge-scan: GraphQL error: {data['errors'][0].get('message')}")
+        return data["data"]
+
+
+def search(owner, since, until, run=gql):
+    """Every PR created from since to until (dates, both inclusive), splitting the window where GitHub caps it."""
+    q = f"user:{owner} is:pr created:{since}..{until}"
+    page = run(SEARCH, {"q": q, "cursor": None})["search"]
+    if page["issueCount"] > SEARCH_CAP and since < until:
+        mid = since + (until - since) // 2
+        yield from search(owner, since, mid, run)
+        yield from search(owner, mid + dt.timedelta(days=1), until, run)
+        return
+    if page["issueCount"] > SEARCH_CAP:
+        print(f"merge-scan: {q!r} has {page['issueCount']} PRs; GitHub returns only {SEARCH_CAP}", file=sys.stderr)
+    while True:
+        yield from (n for n in page["nodes"] if n.get("url"))
+        if not page["pageInfo"]["hasNextPage"]:
+            return
+        page = run(SEARCH, {"q": q, "cursor": page["pageInfo"]["endCursor"]})["search"]
+
+
+def human(actor):
+    return bool(actor) and actor.get("__typename") == "User" and not (actor.get("login") or "").endswith("[bot]")
+
+
+def login(actor):
+    return (actor or {}).get("login") or "ghost"
+
+
+def text_of(pr):
+    return "\n".join([pr.get("body") or ""] + [c["commit"].get("messageBody") or "" for c in pr["commits"]["nodes"]])
+
+
+def marker(pr):
+    for prefix, name in BRANCH.items():
+        if (pr.get("headRefName") or "").startswith(prefix):
+            return name
+    text = text_of(pr)
+    for name, rx in MARKERS:
+        if rx.search(text):
+            return name
+    return None
+
+
+def touches(pr, strict=False):
+    """Why a person is deemed to have touched the PR; empty means no one did."""
+    found = []
+    for r in pr["reviews"]["nodes"]:
+        if not human(r["author"]):
+            continue
+        if r["state"] == "COMMENTED" and not (r.get("body") or "").strip():
+            continue  # the wrapper GitHub makes around a reply posted through the API
+        found.append(f"review {r['state'].lower().replace('_', ' ')}")
+    for c in pr["comments"]["nodes"]:
+        if not human(c["author"]):
+            continue
+        body = c.get("body") or ""
+        if not strict and (SUMMON.match(body) or FIXED.match(body)):
+            continue
+        found.append("comment")
+    for t in pr["reviewThreads"]["nodes"]:
+        nodes = t["comments"]["nodes"]
+        bot_thread = bool(nodes) and not human(nodes[0]["author"])
+        for c in nodes:
+            if not human(c["author"]):
+                continue
+            if not strict and (bot_thread or FIXED.match(c.get("body") or "")):
+                continue
+            found.append("thread")
+    if pr["state"] == "MERGED" and human(pr["mergedBy"]) and login(pr["mergedBy"]) != login(pr["author"]):
+        found.append(f"merged by {login(pr['mergedBy'])}")  # a Bot merger (the Cursor app) is still no person
+    return found
+
+
+def classify(pr, strict=False):
+    if pr["state"] == "OPEN":
+        return BUCKETS[2], []
+    if pr["state"] != "MERGED":
+        return BUCKETS[1], ["closed without merge"]
+    found = touches(pr, strict)
+    return (BUCKETS[1] if found else BUCKETS[0]), found
+
+
+def partial(pr):
+    """True when GitHub holds more reviews, comments, threads or thread replies than one page fetched."""
+    outer = any(pr[k]["totalCount"] > len(pr[k]["nodes"]) for k in ("reviews", "comments", "reviewThreads"))
+    inner = any(t["comments"]["totalCount"] > len(t["comments"]["nodes"]) for t in pr["reviewThreads"]["nodes"])
+    return outer or inner
+
+
+def later(prs):
+    """Which merged PRs a later merged PR reverted, and which it may have fixed forward.
+
+    Returns {url of the earlier PR: [(how, url of the later PR), ...]}, how being
+    "revert" or "fix-forward".
+
+    A revert is a reference to the earlier PR on a line saying "revert" in a PR
+    whose title starts with "revert" ('Revert "..."' from GitHub's button,
+    "revert(pages): ..." from an agent), or a "This reverts [commit] <sha>" line
+    naming the earlier PR's merge commit or one of its commits. Checked
+    2026-11-17 against a title search: all three revert-titled PRs in the 30 days
+    are found. A revert is also how a product decision is undone (all three
+    were), so the revert count is a ceiling on defects, not a defect count.
+
+    A fix-forward candidate is a reference to the earlier PR on a line of the
+    later PR's title, body or commit messages that also holds a fix word ("fix",
+    "regression", "broke", "restore"; "follow-up" is left out because agents use
+    it for planned next steps). Agent PR bodies are long and mention fixes
+    everywhere, so this is a reading list, not a rate: on the 2026-11-17 hand
+    check 3 of 11 sampled candidates were real repairs of the earlier PR.
+
+    References resolve "repo#N" and "repo #N" by the repo's short name, a bare
+    "#N" to the later PR's own repo. Both sides must be in the scanned window, so
+    a PR merged near its end has had less time to be reverted, and a revert of a
+    PR from before the window is not seen. The later PR may be any merged PR.
+    """
+    merged = [p for p in prs if p["state"] == "MERGED"]
+    by_num = {(p["repository"]["nameWithOwner"], p["number"]): p for p in merged}
+    names = collections.defaultdict(set)
+    for p in prs:
+        full = p["repository"]["nameWithOwner"]
+        names[full.split("/")[1].lower()].add(full)
+    by_sha = {}
+    for p in merged:
+        shas = [(p.get("mergeCommit") or {}).get("oid")] + [n["commit"].get("oid") for n in p["commits"]["nodes"]]
+        for sha in filter(None, shas):
+            by_sha[sha] = p
+    found = {}
+
+    def ref(m, repo):
+        url_repo, url_num, full, short, num = m.groups()
+        if url_repo:
+            return by_num.get((url_repo, int(url_num)))
+        if full:
+            return by_num.get((full, int(num)))
+        if short and len(names.get(short.lower(), ())) == 1:
+            return by_num.get((next(iter(names[short.lower()])), int(num)))
+        return by_num.get((repo, int(num)))
+
+    def hit(earlier, how, p):
+        if earlier is None or earlier is p or (how, p["url"]) in found.get(earlier["url"], ()):
+            return False
+        if (earlier.get("mergedAt") or "") > (p.get("mergedAt") or ""):
+            return False  # only a later merge can undo or repair an earlier one
+        found.setdefault(earlier["url"], []).append((how, p["url"]))
+        return True
+
+    for p in merged:
+        repo = p["repository"]["nameWithOwner"]
+        lines = ((p.get("title") or "") + "\n" + text_of(p)).splitlines()
+        reverted = set()
+        for line in lines:
+            if REVERT_TITLE.match(p.get("title") or ""):
+                refs = [m for clause in REVERT_CLAUSE.findall(line) for m in PR_REF.finditer(clause)]
+                for m in refs:
+                    e = ref(m, repo)
+                    if hit(e, "revert", p):
+                        reverted.add(e["url"])
+            for m in REVERT_COMMIT.finditer(line):
+                sha = m.group(1)
+                e = by_sha.get(sha) or next((q for s, q in by_sha.items() if s.startswith(sha)), None)
+                if hit(e, "revert", p):
+                    reverted.add(e["url"])
+        for line in lines:
+            if not FIX_WORD.search(line) or re.search(r"\brevert", line, re.I):
+                continue
+            for m in PR_REF.finditer(line):
+                e = ref(m, repo)
+                if e and e["url"] not in reverted:
+                    hit(e, "fix-forward", p)
+    return found
+
+
+def window(since, until, days):
+    """Inclusive date range; --days N means N calendar days ending on --until."""
+    until = dt.date.fromisoformat(until) if until else dt.datetime.now(dt.timezone.utc).date()
+    since = dt.date.fromisoformat(since) if since else until - dt.timedelta(days=days - 1)
+    if since > until:
+        sys.exit("merge-scan: --since is after --until")
+    return since, until, (until - since).days + 1
+
+
+def kind(reason):
+    if reason.startswith("review"):
+        return "human review"
+    if reason.startswith("merged by"):
+        return "merged by another account"
+    if reason == "closed without merge":
+        return reason
+    return f"human {reason}"
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--days", type=int, default=30, help="window length when --since is not given (default 30)")
+    ap.add_argument("--since", help="first day, YYYY-MM-DD (default: --until minus --days)")
+    ap.add_argument("--until", help="last day, YYYY-MM-DD (default: today, UTC)")
+    ap.add_argument("--owner", action="append", help="GitHub login whose repos to scan (default: the gh user); repeatable")
+    ap.add_argument("--marked-only", action="store_true", help="count only PRs carrying an agent marker")
+    ap.add_argument("--strict", action="store_true", help="count every User-account review, comment or reply as a human touch")
+    ap.add_argument("--samples", type=int, default=0, help="print N sample PRs per bucket")
+    args = ap.parse_args()
+    since, until, days = window(args.since, args.until, args.days)
+    owners = args.owner or [gql("{ viewer { login } }", {})["viewer"]["login"]]
+
+    owned, seen, prs = 0, set(), []
+    for owner in owners:
+        owned += gql(OWNER, {"login": owner})["repositoryOwner"]["repositories"]["totalCount"]
+        for pr in search(owner, since, until):
+            if pr["url"] not in seen:
+                seen.add(pr["url"])
+                prs.append(pr)
+
+    rows, left_out = [], collections.Counter()
+    for pr in prs:
+        if not human(pr["author"]):
+            left_out["opened by a bot"] += 1
+            continue
+        if TOOL_PR.search(text_of(pr)):
+            left_out["correction-log row PRs"] += 1
+            continue
+        m = marker(pr)
+        if args.marked_only and not m:
+            left_out["unmarked"] += 1
+            continue
+        bucket, why = classify(pr, args.strict)
+        rows.append({"pr": pr, "marker": m or "unmarked", "bucket": bucket, "why": why,
+                     "other": classify(pr, not args.strict)[0], "partial": partial(pr)})
+
+    n = len(rows)
+    buckets = collections.Counter(r["bucket"] for r in rows)
+    pct = lambda k: f"{100 * k / n:.0f}%" if n else "n/a"
+    print(f"agent PRs {n} of {len(prs)} opened in {', '.join(owners)} repos, {since}..{until} ({days} days)")
+    if left_out:
+        print("  left out: " + ", ".join(f"{v} {k}" for k, v in sorted(left_out.items())))
+    print()
+    print(f"  {'window':24}{since}..{until} ({days} days)")
+    print(f"  {'repos scanned':24}{owned} owned, {len({r['pr']['repository']['nameWithOwner'] for r in rows})} with agent PRs in the window")
+    markers = collections.Counter(r["marker"] for r in rows)
+    print(f"  {'agent PRs':24}{n:5d}         " + ", ".join(f"{k} {v}" for k, v in markers.most_common()))
+    kinds = collections.Counter(k for r in rows for k in {kind(w) for w in r["why"]})
+    detail = {BUCKETS[1]: ", ".join(f"{k} {v}" for k, v in kinds.most_common())}
+    for b in BUCKETS:
+        print(f"  {b:24}{buckets[b]:5d}  {pct(buckets[b]):>4}   {detail.get(b, '')}".rstrip())
+    other = sum(1 for r in rows if r["other"] == BUCKETS[0])
+    rule, alt = ("strict", "default") if args.strict else ("default", "strict")
+    print(f"  rule: {rule}; under the {alt} rule merged without a human would be {other} ({pct(other)})")
+    undone = later(prs)
+    merged_rows = [r for r in rows if r["pr"]["state"] == "MERGED"]
+    groups = lambda rs: collections.Counter("no human" if r["bucket"] == BUCKETS[0] else "a human" for r in rs)
+    rate = lambda k, d: f"{100 * k / d:.1f}%" if d else "n/a"
+    hits = {how: [r for r in merged_rows if any(h == how for h, _ in undone.get(r["pr"]["url"], ()))]
+            for how in ("revert", "fix-forward")}
+    split, base = groups(hits["revert"]), groups(merged_rows)
+    print(f"  {'reverted later':24}{len(hits['revert']):5d}  {rate(len(hits['revert']), len(merged_rows)):>5} of {len(merged_rows)} merged;  "
+          + "; ".join(f"{split[g]} of {base[g]} merged with {g} ({rate(split[g], base[g])})" for g in ("no human", "a human")))
+    print(f"  {'fix-forward candidates':24}{len(hits['fix-forward']):5d}         text match, not a rate: 3 of 11 were real repairs on the author's 2026-11-17 check")
+    print("  both count only PRs where both sides are in the window; a revert also undoes product decisions,")
+    print("  so read the reverted PRs (--samples) before calling any of them a defect")
+    cut = sum(1 for r in rows if r["partial"])
+    if cut:
+        print(f"  {cut} PR{'s' if cut > 1 else ''} hold{'' if cut > 1 else 's'} more reviews, comments or threads than one page fetched; the touch read there is partial")
+    if args.samples:
+        random.seed(0)
+        for b in BUCKETS:
+            group = [r for r in rows if r["bucket"] == b]
+            print(f"\n== {b} ({len(group)})")
+            for r in random.sample(group, min(args.samples, len(group))):
+                why = collections.Counter(r["why"])
+                print(f"- {r['pr']['url']}  {r['pr']['createdAt'][:10]}  {r['marker']}  "
+                      + (", ".join(f"{k} x{v}" if v > 1 else k for k, v in why.items()) + "  " if why else "")
+                      + f"{r['pr']['title'][:60]!r}")
+        for how in ("revert", "fix-forward"):
+            group = hits[how]
+            print(f"\n== {how} ({len(group)})")
+            for r in group if how == "revert" else group[:args.samples]:
+                by = ", ".join(u for h, u in undone[r["pr"]["url"]] if h == how)
+                print(f"- {r['pr']['url']}  {r['bucket']}  {r['pr']['title'][:50]!r}  by {by}")
+
+
+if __name__ == "__main__":
+    main()

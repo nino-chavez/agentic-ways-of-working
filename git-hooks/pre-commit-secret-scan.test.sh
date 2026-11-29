@@ -162,5 +162,30 @@ g git -C "$R" commit -q --no-verify -m "a key that got past the hook"
 g git -C "$R" rm -q leaked.txt
 expect_pass "deleting a file that holds a key"
 
+# --- Public-content guard: opt-in per repo, and only with the guard installed.
+# The markers are synthetic and live outside the repo, as a real list would.
+printf 'acme widgets\n' > "$TMP/markers.txt"
+export PUBLIC_CONTENT_MARKERS="$TMP/markers.txt"
+cp "$HERE/public-content-guard.py" "$HOOKS/public-content-guard.py"
+
+stage "worked example from Acme-Widgets"
+expect_pass "a listed name in a repo that has not opted in"
+
+printf '# opted in\n' > "$R/.public-content-guard"
+g git -C "$R" add .public-content-guard
+g git -C "$R" commit -q -m "opt in to the public-content guard"
+
+stage "worked example from Acme-Widgets"
+expect_block "a listed name in a repo that opted in"
+
+stage "acme alone and widgets alone are fine"
+expect_pass "the words of a listed name, apart"
+
+rm "$HOOKS/public-content-guard.py"
+stage "worked example from Acme-Widgets"
+expect_pass "an opted-in repo without the guard installed is not blocked"
+printf '%s' "$OUT" | grep -q 'not installed' && pass "and says the guard is not installed" \
+  || fail "the missing guard was not reported"
+
 echo
 [ "$fails" -eq 0 ] && echo "all passed" || { echo "$fails failed"; exit 1; }

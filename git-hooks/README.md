@@ -279,6 +279,39 @@ renamed file and knew no key shape for seven providers. Writing the test
 found three more skipped cases: a file whose name is not plain ASCII, a name
 git reads as a pattern, and a symlink replaced by a regular file.
 
+## Names guard before a commit
+
+`public-content-guard.py` refuses a commit that adds a name you listed: a
+client, a private repository, a home path. A secret scan does not catch those,
+and a pushed commit stays public.
+
+- **Your list stays out of the repo.** One marker per line in
+  `~/.config/public-content-guard/markers.txt`, or the file
+  `PUBLIC_CONTENT_MARKERS` names. With no list, the hook says so and lets the
+  commit through.
+- **A repo opts in** by tracking a `.public-content-guard` file at its root.
+  That file is data, never code. `allow: some phrase` permits a phrase in that
+  repo, and `allow-path: some/glob` skips paths.
+- **Install by symlink.** Link the script beside the `pre-commit` hook. The
+  hook runs it only in a repo that opted in.
+- **A marker matches as a run of words.** `acme widgets` matches
+  `Acme-Widgets` and `acme_widgets`, not `acme` alone. A joined spelling such
+  as `acmewidgets` needs its own line.
+- **The hook reads the staged change only.** Before the first push of a
+  branch, run `public-content-guard.py --range origin/main..HEAD`. It reads
+  every commit's added lines, paths and message. `--tree` reads every tracked
+  file.
+
+Tests (throwaway repos, made-up markers):
+
+```sh
+python3 -m unittest discover -s tests -p 'test_public_content_guard.py'
+python3 git-hooks/public-content-guard.py --self-test
+```
+
+Added 2026-11-29. Its first run here found private names in comments and test
+fixtures. They were replaced with stand-ins in the same change.
+
 ## Note on global `core.hooksPath`
 
 Git honors exactly one `hooksPath`. Repos that set their own (Husky, lefthook)
@@ -297,7 +330,8 @@ a repo relies on hand-written non-Husky hooks, install per-repo there instead.
 | `commit-msg` | Symlink to `prepare-commit-msg`; stamps editor-composed commits |
 | `prepare-commit-msg.test.sh` | Regression test for the trailer |
 | `pre-commit-secret-scan` | Refuses a commit that stages a provider key |
-| `pre-commit-secret-scan.test.sh` | Regression test for the secret scan |
+| `pre-commit-secret-scan.test.sh` | Regression test for the secret scan and the names guard's hook wiring |
+| `public-content-guard.py` | Refuses a commit that adds a name from your private marker list |
 | `claude-review-run.sh` | Background worker that calls `claude` and writes the review |
 | `claude-review.conf.example` | Per-repo config template |
 | `install.sh` | Global or per-repo installer |
