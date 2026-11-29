@@ -158,16 +158,15 @@ Derived rules:
 - **Hard requirements need hard checks, including this one.** A harness
   cleaner that only produces advice repeats the failure it exists to catch —
   a correct diagnosis nobody acts on is indistinguishable from no diagnosis.
-  [`commands/doctor.md`](../commands/doctor.md), which is Claude Code's
-  built-in `/doctor` text plus one added check, audits installation health,
-  unused skills/MCP servers/plugins (with context-cost accounting that knows
-  which tool schemas are deferred and therefore free), memory-file
-  duplication, derivable content in checked-in `CLAUDE.md` files, slow hooks,
-  version currency, permission-mode defaults, and read-only commands worth
-  pre-approving — and includes a check for exactly the failure mode above:
-  whether each extension it finds is backed by version control or not. It
-  proposes every fix read-only first and applies nothing without
-  confirmation.
+  Claude Code's built-in `/doctor` audits installation health, unused
+  skills/MCP servers/plugins (with context-cost accounting that knows which
+  tool schemas are deferred and therefore free), memory-file duplication,
+  derivable content in checked-in `CLAUDE.md` files, slow hooks, version
+  currency, permission-mode defaults, and read-only commands worth
+  pre-approving. [`commands/unbacked.md`](../commands/unbacked.md) adds a
+  check for exactly the failure mode above: whether each extension is backed
+  by version control or not. Both propose every fix read-only first and
+  apply nothing without confirmation.
 - **A durable tool is re-runnable by design.** `/doctor`'s checks are
   read-only scans before they are anything else, specifically so the same
   audit can run again later and catch drift the first run didn't.

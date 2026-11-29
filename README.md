@@ -47,7 +47,7 @@ So there's exactly one canonical doc — [`principles/working-style.md`](princip
 | **Token economics** | Session hygiene beats payload trimming; subagents are context firewalls | [`read-guard.py`](hooks/read-guard.py) (reads) + [`output-trim.py`](hooks/output-trim.py) (Bash output) + [statusline](statusline.py) |
 | **Dispatch routing** | Keep judgment in the parent; require classification before worker launch where a gated adapter is installed | [dispatch contract](docs/dispatch-routing.md); native hooks remain host-dependent |
 | **Session retention** | Promote durable truth before raw transcripts expire; lifecycle hooks enqueue and background workers mine | [`session-closeout`](skills/session-closeout/SKILL.md) + [retention pattern](docs/session-retention.md) |
-| **Harness hygiene** | Know what loads, what's used, and what's backed up before it disappears | [`/unbacked`](commands/unbacked.md) + [`/doctor`](commands/doctor.md) |
+| **Harness hygiene** | Know what loads, what's used, and what's backed up before it disappears | Claude Code's built-in `/doctor` + [`/unbacked`](commands/unbacked.md) |
 | **Canonical-pattern-first** | Read the vendor's approach before hand-rolling auth, payments, or webhooks. Custom shapes name their disqualifier | judgment |
 | **Calibrate rigor to stakes** | The bar comes from who depends on the work, not from where the file sits | judgment |
 | **Prose voice, no fabrication** | Human-facing prose loads the voice guide first, and never invents an interior state the author didn't have | judgment |
@@ -80,9 +80,11 @@ The portable preferences snapshot is [`principles/working-style.md`](principles/
 
 **Session retention.** One Codex home directory reached roughly **24 GB**, split between 18.5 GiB of reproducible worktree output and 5.04 GiB of archived transcripts. Mining 605 transcripts produced a 34 MB recall database, but ingestion could not prove that every project-specific lesson had moved into its owning repository. The [`session-closeout`](skills/session-closeout/SKILL.md) skill makes that semantic gate explicit; the [retention pattern](docs/session-retention.md) keeps hooks fast, provenance attached, and deletion behind a current watermark plus human judgment.
 
-**Harness hygiene.** The harness rots two ways: bloat that accumulates, and tooling that could quietly disappear because it was never version-controlled. An audit of one setup found a dozen extensions in that unbacked state, one of them used seven times. [`/doctor`](commands/doctor.md) is Claude Code's built-in `/doctor` checkup with one check added: whether each extension it finds is backed by version control at all. It maps the whole harness read-only and applies nothing without confirmation. [`/unbacked`](commands/unbacked.md) is that added check on its own, for running beside the built-in command. Installing `commands/doctor.md` replaces the built-in `/doctor` with its July 2026 text. Features added since then, such as `/doctor prompt-audit`, do not run while it is installed.
+**Harness hygiene.** The harness rots two ways: bloat that accumulates, and tooling that could quietly disappear because it was never version-controlled. An audit of one setup found a dozen extensions in that unbacked state, one of them used seven times. Claude Code's built-in `/doctor` covers the first: it maps what loads and what goes unused, read-only, and applies nothing without confirmation. [`/unbacked`](commands/unbacked.md) covers the second: whether each extension is backed by version control at all.
 
 *Corrected 2026-11-24: this paragraph first said the command was built here and vanished within four days. It was Claude Code's built-in command, and it was never lost.*
+
+*Changed 2026-11-29: this repository used to ship `commands/doctor.md`, a copy of the built-in `/doctor` text with the version-control check inside it. Installed, the copy replaced the built-in command and hid what later versions added, so the check now ships alone as `/unbacked`. If you installed the copy, delete `~/.claude/commands/doctor.md`.*
 
 ## What's in the box
 
@@ -91,7 +93,6 @@ principles/working-style.md   The canonical doc. Harness-agnostic. Start here.
 adapters/                     Thin pointers: CLAUDE.md, AGENTS.md, GEMINI.md
 skills/                       The methodology suite (see below)
 commands/campsite.md          /campsite — toggle the north-star working stance
-commands/doctor.md            /doctor — Claude Code's built-in checkup plus a version-control check
 commands/unbacked.md          /unbacked — which extensions no git repository tracks
 hooks/                        anti-hesitation, campsite, blueprint-session-start, worktree-guard, read-guard,
                               output-trim, worktree-reaper, connector-reaper, session-reaper,
@@ -167,5 +168,3 @@ This is a snapshot of a working method, not a finished standard. The principles 
 ## License
 
 MIT — see [LICENSE](LICENSE).
-
-One exception: most of [`commands/doctor.md`](commands/doctor.md) is the text of Claude Code's built-in `/doctor` command, which is Anthropic's. This license covers only the additions named at the top of that file.
