@@ -55,14 +55,17 @@ BIN_DIR="${AWW_BIN_DIR:-$HOME/.local/bin}"
 head "Command-line tools -> $BIN_DIR"
 # place() replaces whatever is at the destination. That is right inside
 # ~/.claude and wrong in a shared bin folder, where a same-named command may be
-# someone else's. So this step only creates, or refreshes its own link or copy.
+# someone else's. So this step only creates. It leaves an existing file alone
+# unless that file is already this repo's link or an identical copy. In --copy
+# mode an older copy therefore stays until you delete it and re-run.
 for f in "$REPO_DIR"/bin/*; do
   [[ -f "$f" ]] || continue
   dest="$BIN_DIR/$(basename "$f")"
   if [[ -L "$dest" && "$(readlink "$dest")" == "$f" ]] || { [[ -f "$dest" && ! -L "$dest" ]] && cmp -s "$f" "$dest"; }; then
     say "$(basename "$dest") (already in place)"
   elif [[ -e "$dest" || -L "$dest" ]]; then
-    say "SKIP $(basename "$dest"): $dest exists and did not come from here. Move it aside and re-run."
+    say "SKIP $(basename "$dest"): $dest exists and is not this repo's current link or copy."
+    say "     If it is an older copy from here, delete it and re-run. Otherwise it is yours; leave it."
   else
     mkdir -p "$BIN_DIR"
     if [[ "$MODE" == "copy" ]]; then cp "$f" "$dest"; else ln -s "$f" "$dest"; fi
