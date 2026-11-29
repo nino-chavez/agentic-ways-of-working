@@ -157,8 +157,9 @@ or sending, a sign-in, or a product choice.
 **In this repository.** "Default to action" in the
 [principles](../principles/working-style.md) is the rule to keep going. The
 receipt is the [`session-closeout`](../skills/session-closeout/SKILL.md) skill.
-The pull request counts come from [`merge-scan`](../bin/merge-scan). The rule
-that says when a task counts as finished is not here yet.
+The pull request counts come from [`merge-scan`](../bin/merge-scan), and the
+message count from [`stop-scan`](../bin/stop-scan). The rule that says when a
+task counts as finished is not here yet.
 
 **The number.**
 
@@ -186,11 +187,16 @@ involved, because people go where the risk is
 
 ```bash
 merge-scan --days 30 --samples 5
+stop-scan --since 2026-11-01 --samples 3
 ```
 
-Read its header first. The share merged with no person is a floor, because
-some comments it counts as a person's are an agent's. And it cannot see review
-that happens in the chat before a pull request exists.
+Read each header first. `merge-scan`'s share merged with no person is a floor,
+because some comments it counts as a person's are an agent's, and it cannot see
+review that happens in the chat before a pull request exists. `stop-scan` reads
+your own Claude Code transcripts on your own machine. It counts short messages
+that begin with a go-ahead phrase, which is a stand-in for "only moved the
+agent on", and its phrase lists are one person's. Read your samples and edit
+them.
 
 ## Correct
 
@@ -240,19 +246,18 @@ This page comes from that list. Every outside voice above is a row in it.
   its own installer.
 - **The secret scan and the names guard.** Link them beside the review hooks,
   as [`git-hooks/README.md`](../git-hooks/README.md) describes.
-- **The pull request counts.** The installer links `merge-scan` into
-  `~/.local/bin`, unless a file of that name is already there.
+- **The two counts under Finish.** The installer links `merge-scan` and
+  `stop-scan` into `~/.local/bin`, unless a file of that name is already there.
 
 ## What is not here yet
 
 - The script that briefs a session at its start.
 - The command that logs a correction, and the one that logs a judged source.
-- The script that counts messages spent moving an agent past a stop.
 - The three levels of checking as a table, and the rule for when a task counts
   as finished.
 
-Most numbers on this page come from those. Until they are published, you can
-run the pull request counts on your own repositories and not the rest.
+Several numbers on this page come from those. Until they are published, you
+can run the two counts under Finish on your own work and not the rest.
 
 ## How the numbers and attributions were made
 

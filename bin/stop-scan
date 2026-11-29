@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+"""stop-scan — how often you had to nudge an agent past a stop it should not have made.
+
+Reads Claude Code session transcripts (~/.claude/projects/*/*.jsonl) and counts the
+short messages you typed that begin with a go-ahead phrase: "merge it", "push it
+and open a PR", "close out the session", "next", "keep going", "yes". That is a
+stand-in for messages typed only to move an agent on. It is a prefix match on
+messages of 25 words or fewer, so "yes, and change the design" counts too. Each
+is sorted by the change that would remove that stop:
+
+  A1 ship       the agent stopped before push, PR or merge
+  A2 closeout   the agent stopped before running session-closeout
+  B  classifier the auto-mode classifier refused the merge/delete/deploy first
+  C  gate       the agent was waiting on something only a person can do
+  D  wait       the agent ended the turn while background work ran
+  E  other
+
+What it is for: a rule that says a task has a finish line (commit, push, merge,
+clean up, close out) should make these messages rarer. Run it over a window
+before the rule and again after. Compare shares, not counts, because how much
+you type changes too. A gate stop is a correct stop, so do not push the total
+toward zero.
+
+Only messages whose transcript origin is "human" count, so injected prompts and
+other sessions' messages are left out. Lever buckets C-E are regex heuristics
+over the agent's last text; read samples (--samples) before trusting a shift.
+NUDGE, GATE and WAIT below hold one person's phrases, and FINISH_REFUSALS one
+setup's refusal names. Read your own samples, then edit them to match.
+
+It reads your own transcripts on your own machine and sends nothing anywhere.
+The report prints your most common matching phrases. --samples also prints the
+messages themselves and the end of the agent's text before each.
+
+Dates are compared with the transcripts' UTC timestamps. If it reports 0 of 0,
+nothing matched: check that the folder holds transcripts, that the window is
+right, and that your Claude Code version marks a typed message with an origin
+of kind "human".
+
+Usage:
+  stop-scan [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--samples N]
+"""
+import argparse
+import collections
+import glob
+import json
+import os
+import random
+import re
+
+ROOT = os.path.expanduser("~/.claude/projects")
+NUDGE = re.compile(
+    r"^\W*(ok(ay)?[, ]*)?(continue|go( on| ahead)?|proceed|keep going|carry on|next|yes|yep|do it|do all|"
+    r"all( of them)?|both|finish( it| up)?|wrap( it)? up|close ?out|closeout|commit( and push)?|push|merge( it)?|"
+    r"ship( it)?|done\??|status\??|what'?s next\??|next steps?\??|resume|go for it|land it|clean ?up)\b",
+    re.I,
+)
+REFUSAL = re.compile(r"denied by the Claude Code auto mode classifier\. Reason: \[([^\]]+)\]")
+FINISH_REFUSALS = {"Merge Without Review", "Irreversible Local Destruction", "Production Deploy", "Git Destructive", "CI Bypass"}
+GATE = re.compile(
+    r"(one-time code|verification code|sign[- ]in|log ?in|approve|your call|you decide|needs you|need you|your (yes|go|ok)|"
+    r"publish|schedule|business suite|credential|password|1password|pick (one|from)|which (one|option)|choose|kill switch|production)",
+    re.I,
+)
+WAIT = re.compile(
+    r"(notif(y|ied)|when (it|they|the \w+) (finish|finishes|report|come back|completes)|watcher|still running|is running|"
+    r"are running|running now|in the background|once (it|they|the \w+) (finish|finishes|land|reports)|queue)",
+    re.I,
+)
+
+
+def text_of(content):
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return " ".join(b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text")
+    return ""
+
+
+def intent(msg):
+    m = msg.lower()
+    if re.search(r"close ?out|wrap up|clean up the worktree|^done\b", m):
+        return "closeout"
+    if re.search(r"\b(push|merge|commit|deploy|open (a|the) pr|ship)\b", m):
+        return "ship"
+    if re.search(r"^\W*status", m):
+        return "status"
+    return "continue"
+
+
+def lever(row):
+    if row["intent"] in ("ship", "closeout") and FINISH_REFUSALS & set(row["before"]):
+        return "B  classifier"
+    if row["intent"] == "ship":
+        return "A1 ship"
+    if row["intent"] == "closeout":
+        return "A2 closeout"
+    tail = row["prev"][-400:]
+    if GATE.search(tail):
+        return "C  gate"
+    if WAIT.search(tail):
+        return "D  wait"
+    return "E  other"
+
+
+def scan(since, until):
+    rows, typed = [], 0
+    for path in glob.glob(f"{ROOT}/*/*.jsonl"):
+        if os.path.basename(os.path.dirname(path)).startswith(("-private-tmp", "-private-var")):
+            continue
+        last_text, before, pending = "", [], None
+        with open(path, errors="replace") as fh:
+            for line in fh:
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if rec.get("isSidechain"):
+                    continue
+                content = (rec.get("message") or {}).get("content")
+                if rec.get("type") == "assistant":
+                    t = text_of(content).strip()
+                    if t:
+                        last_text = t
+                    continue
+                if rec.get("type") != "user" or rec.get("isMeta"):
+                    continue
+                if isinstance(content, list) and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
+                    for b in content:
+                        if isinstance(b, dict) and b.get("type") == "tool_result":
+                            out = b.get("content")
+                            out = text_of(out) if isinstance(out, list) else str(out or "")
+                            hit = REFUSAL.search(out[:300])
+                            if hit:
+                                before.append(hit.group(1))
+                                if pending is not None:
+                                    pending["after"].append(hit.group(1))
+                    continue
+                msg = text_of(content).strip()
+                if not msg or msg.startswith(("<", "[")):
+                    continue
+                ts = rec.get("timestamp", "")
+                human = (rec.get("origin") or {}).get("kind") == "human"
+                nudge = None
+                if since <= ts < until and human:
+                    typed += 1
+                    if len(msg.split()) <= 25 and NUDGE.search(msg):
+                        nudge = {"ts": ts, "msg": msg[:120], "intent": intent(msg), "prev": last_text[-600:], "before": before, "after": []}
+                        rows.append(nudge)
+                # Any real user message, typed or injected, ends the stretch in which a
+                # refusal is credited to the last go-ahead. Before 2026-11-29 an injected
+                # prompt left that stretch open, and a later refusal was counted against it.
+                pending = nudge
+                last_text, before = "", []
+    return rows, typed
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--since", default="2026-09-25", help="first day, YYYY-MM-DD (default 2026-09-25, the start of the first window this was run on; pass your own)")
+    ap.add_argument("--until", default="9999", help="day to stop before, YYYY-MM-DD (default: no end)")
+    ap.add_argument("--samples", type=int, default=0, help="print N sample stops per lever")
+    args = ap.parse_args()
+    rows, typed = scan(args.since, args.until)
+    for r in rows:
+        r["lever"] = lever(r)
+    share = f"{100 * len(rows) / typed:.0f}%" if typed else "n/a"
+    print(f"nudges {len(rows)} of {typed} typed messages ({share}), {args.since} to {args.until}")
+    for name, n in sorted(collections.Counter(r["lever"] for r in rows).items()):
+        print(f"  {n:4d}  {name}")
+    refused = sum(1 for r in rows if r["intent"] == "ship" and FINISH_REFUSALS & set(r["after"]))
+    print(f"  classifier refusals right after an explicit ship request: {refused}")
+    top = collections.Counter(re.sub(r"[^a-z' ]", "", r["msg"].lower()).strip()[:30] for r in rows)
+    print("  most common: " + ", ".join(f"{k!r} {v}" for k, v in top.most_common(8)))
+    if args.samples:
+        random.seed(0)
+        for name in sorted({r["lever"] for r in rows}):
+            group = [r for r in rows if r["lever"] == name]
+            print(f"\n== {name}")
+            for r in random.sample(group, min(args.samples, len(group))):
+                print(f"- {r['ts'][:16]}  {r['msg'][:60]!r}\n    agent ended: {r['prev'][-240:]!r}")
+
+
+if __name__ == "__main__":
+    main()
