@@ -49,7 +49,9 @@ For each path:
 1. Resolve symlinks with `readlink`, one level at a time. The folder itself may be a link: a
    `~/.claude/commands` that points into another repository is common.
 2. Ask the repository that contains the path whether it tracks it:
-   `git -C <repo-root> ls-files --error-unmatch <path>`.
+   `git -C <repo-root> ls-files --error-unmatch <path>`. When that fails, ask the same repository
+   whether it ignores the path: `git -C <repo-root> check-ignore -q <path>`. An ignored file and a
+   file never added both fail the first test; only the second tells them apart.
 3. Check the link's own directory entry as well as its target. When a link resolves into a different
    repository, test both: the pointer in the repository that holds it, and the target in the
    repository it points into.
@@ -62,24 +64,23 @@ For each path:
    untracked link anywhere in the chain makes the wiring untracked. A folder link above a file is
    not part of that file's chain; rule 5 covers it.
 7. A skill is a folder, and its content is every file in that folder. Leave out generated files
-   such as `__pycache__` and `.DS_Store`. Handle a file git ignores as the Content step says:
-   named, never counted. If any remaining file has no tracked copy, the whole skill takes that
-   file's state, and its row names the files.
+   such as `__pycache__` and `.DS_Store`. If any remaining file is not tracked, the skill counts as
+   content at risk, and its row names each such file with its state.
 
 Then give each extension one state. Decide the content first, the wiring second.
 
-**Content.** Find the real file: the path itself, or the last target if the path is a link. For a
-skill, apply this to each file in its folder, and let the worst result stand.
+**Content.** Find the real file: the path itself, or the last target if the path is a link. Apply
+the first of these that fits.
 
-- Git tracks the real file: the content is safe. Go on to the wiring.
-- The real file is inside a git working tree and was never added. The state is **Untracked file**
-  for a plain file, or **Target untracked** for a link. It does not matter whether the link itself
-  is tracked.
-- Git ignores the real file (`git check-ignore -q <path>` succeeds). Someone left it out on purpose,
-  and it may hold a secret. It gets no state and no row. Name it in a line under the tables as
-  ignored, with no copy in git, and propose nothing for it.
-- No git working tree is around the real file: the state is **Outside git**, for a plain file and
-  for a link alike.
+1. Git tracks the real file: the content is safe. Go on to the wiring.
+2. Git ignores the real file: the state is **Ignored**. Someone left it out on purpose, and it may
+   hold a secret. It has no copy in git, so it counts as content at risk, but nothing is ever
+   proposed for it.
+3. The real file is inside a git working tree and was never added: the state is **Untracked file**
+   for a plain file, or **Target untracked** for a link. It does not matter whether the link itself
+   is tracked.
+4. No git working tree is around the real file: the state is **Outside git**, for a plain file and
+   for a link alike.
 
 **Wiring.** This applies only when the content is safe.
 
@@ -90,9 +91,9 @@ skill, apply this to each file in its folder, and let the worst result stand.
 
 Every state except Tracked counts as unbacked. Use these state names as written.
 
-The states are not equally serious. In **Untracked file**, **Target untracked** and **Outside git**
-the content has no copy. In **Pointer untracked** the content is safe and only the wiring is at
-risk: the name under which a session finds it.
+The states are not equally serious. In **Ignored**, **Untracked file**, **Target untracked** and
+**Outside git** the content has no copy. In **Pointer untracked** the content is safe and only the
+wiring is at risk: the name under which a session finds it.
 
 A link whose target does not exist is a broken link. The session cannot load it, so it is not in
 the list and has no state. Name each one in its own line of the report, whether or not anything
@@ -127,19 +128,25 @@ Order the rows by what is at stake:
 3. **Content at risk, usage unknown.**
 4. **Wiring only.** Every Pointer untracked link.
 
+An Ignored row keeps its place in this order. Its action reads "ignored on purpose, nothing
+proposed", not commit or remove.
+
 When several links share one cause, report them as one row that names the cause and the count. Four
 folder links in a `~/.claude` that is not under git are one row.
 
 A tracked script that creates a link does not make the link tracked. Keep the state Pointer
 untracked, count it under wiring only, and name the script in its row as what rebuilds it.
 
-If nothing is unbacked, no link is broken and no file is ignored, say so in one line and stop.
+If nothing is unbacked and no link is broken, say so in one line and stop.
 
 ## What to propose
 
 Ask one question that covers every proposal. Offer "Back up the used ones (recommended)", "Let me
 pick" and "Change nothing". Apply only what the answer covers.
 
+- **An Ignored item, at either scope:** propose nothing, whatever the rules below say. Say that it
+  has no copy in git and that it was ignored on purpose. Whether to keep a copy somewhere else is
+  the person's call.
 - **A user-scope item inside a git working tree:** propose `git add` for it, then the commit after
   confirmation. For a link in the Target untracked state, the file to add is its target, in the
   repository that holds the target.
@@ -157,6 +164,6 @@ pick" and "Change nothing". Apply only what the answer covers.
   and say where it went. Removing an unused link whose target is tracked loses only the link.
 
 Never run `git add -f`. Never propose adding a file that git ignores, or one whose name or place
-suggests a credential, such as `.env`, a key or a token. Say that it exists and leave it.
+suggests a credential, such as `.env`, a key or a token.
 
 After applying, run steps 1 and 2 again for the items you changed and report their new state.
