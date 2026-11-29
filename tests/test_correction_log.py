@@ -389,6 +389,30 @@ class CorrectionLogTests(unittest.TestCase):
         self.assertEqual(self.heads(), [])
         self.assertEqual(len(self.spooled()), 1)
 
+    def test_the_secret_hook_sees_a_row_a_local_commit_already_put_in_the_record(self) -> None:
+        (self.hooks / "pre-commit").write_text(
+            "#!/bin/sh\ngit diff --cached -U0 | grep -q 'BLOCKED-BY-SCAN' && exit 1\nexit 0\n")
+        risky = "2026-10-14\t*\trow carrying BLOCKED-BY-SCAN\tx\ty\tz\ts"
+        path = self.checkout / RECORD
+        path.write_text(HEADER + risky + "\n")
+        git("commit", "--no-verify", "-am", "a local commit, never pushed or scanned, holds the row", cwd=self.checkout)
+        self.spool.parent.mkdir(parents=True)
+        self.spool.write_text(risky + "\n")
+        result = self.run_script("--publish")
+        self.assertIn("secret scan flagged", result.stderr)
+        self.assertEqual(self.heads(), [])
+        self.assertEqual(self.spooled(), [risky])
+
+    def test_the_secret_hook_is_shown_only_the_new_rows(self) -> None:
+        seen = self.root / "hook-saw"
+        (self.hooks / "pre-commit").write_text(
+            '#!/bin/sh\ngit diff --cached -U0 | grep "^+[^+]" > "$HOOK_SAW"\nexit 0\n')
+        (self.writer / RECORD).write_text(HEADER + "2026-10-14\t*\tsecond machine\tx\ty\tz\ts\n")
+        git("commit", "-am", "another machine's row, not pulled here", cwd=self.writer)
+        git("push", "origin", "main", cwd=self.writer)
+        self.log(1, HOOK_SAW=str(seen))
+        self.assertEqual(seen.read_text(), "+" + row(1) + "\n")
+
     def test_a_relative_hooks_path_is_read_from_the_checkout(self) -> None:
         local = self.checkout / ".githooks"
         local.mkdir()

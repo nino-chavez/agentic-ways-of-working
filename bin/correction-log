@@ -297,17 +297,23 @@ def branch_name() -> str:
     return f"{LABEL}/{slug or 'machine'}"
 
 
-def secret_scan(blob: str) -> None:
-    """Run the pre-commit hook over the new rows. commit-tree runs no hooks, and a key in a
-    row would be on GitHub the moment the branch is pushed, before any hosted scan looks."""
+def secret_scan(todo: list[str]) -> None:
+    """Run the pre-commit hook over the rows about to be published. commit-tree runs no hooks,
+    and a key in a row would be on GitHub the moment the branch is pushed, before any hosted
+    scan looks. A pre-commit hook reads `git diff --cached`, which is against HEAD, so the index
+    it gets is HEAD with every row appended to HEAD's own copy of the record. Each row then
+    shows as an added line, including one a local commit already put in that copy."""
     hooks = git("config", "--get", "core.hooksPath", check=False).strip()
     # A relative core.hooksPath is relative to the checkout; joining leaves an absolute one as it is.
     hook = REPO / pathlib.Path(hooks).expanduser() / "pre-commit" if hooks else REPO / ".git/hooks/pre-commit"
     if not os.access(hook, os.X_OK):  # fail closed
         raise PublishError(f"no pre-commit secret hook at {hook}; install one, then run {TOOL} --publish")
+    head_text = git("show", f"HEAD:{RECORD_PATH}") if git("ls-tree", "HEAD", "--", RECORD_PATH).strip() else ""
+    scan_text = head_text + ("\n" if head_text and not head_text.endswith("\n") else "") + "".join(r + "\n" for r in todo)
+    blob = git("hash-object", "-w", "--stdin", stdin=scan_text).strip()
     with tempfile.TemporaryDirectory() as tmp:
         env = {"GIT_INDEX_FILE": os.path.join(tmp, "index")}
-        git("read-tree", "HEAD", env=env)  # diff --cached is against HEAD: only the record differs
+        git("read-tree", "HEAD", env=env)  # so only the record differs from HEAD
         git("update-index", "--add", "--cacheinfo", f"100644,{blob},{RECORD_PATH}", env=env)  # --add: the record may be new
         r = run([str(hook)], env=env, check=False)
     if r.returncode:
@@ -356,7 +362,7 @@ def publish() -> None:
             tree = git("write-tree", env=env).strip()
         if git("diff-tree", "-r", "--name-only", base, tree).split() != [RECORD_PATH]:
             raise PublishError("built commit touches more than the record; nothing pushed")
-        secret_scan(blob)
+        secret_scan(todo)
 
         branch = branch_name()
         remote = git("rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{branch}", check=False).strip()
