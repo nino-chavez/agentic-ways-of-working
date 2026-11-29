@@ -140,9 +140,9 @@ class DevServerMatchTests(unittest.TestCase):
     def test_a_build_is_not_a_dev_server(self) -> None:
         self.assertFalse(sr.looks_like_dev_server("node /r/node_modules/.bin/vite build"))
 
-    # Measured 2026-09-24 in apps/volley-watch: the argv wrangler ACTUALLY runs
+    # Measured 2026-09-24 in apps/tv-app: the argv wrangler ACTUALLY runs
     # as, none of which contained the old "wrangler dev" substring.
-    WT = "/Users/nino/Workspace/dev/apps/volley-watch/.worktrees/codex/apple-tv-release-ready-20260921"
+    WT = "/Users/me/Workspace/dev/apps/tv-app/.worktrees/codex/release-ready-20260921"
     WRANGLER_ROOT = (
         f"node {WT}/node_modules/wrangler/bin/wrangler.js pages dev "
         "/private/tmp/rotation-delivery-reviewed-20260922 --port 8773 --ip 127.0.0.1 "
@@ -235,10 +235,10 @@ class ClientScanTests(unittest.TestCase):
     """The measured false positive: a BRANCH NAME containing "codex"."""
 
     CMD = (
-        "node /Users/n/dev/rally-hq/.worktrees/codex/bloom-application-journey"
+        "node /Users/n/dev/shop-hq/.worktrees/codex/checkout-journey"
         "/node_modules/.bin/vite dev --host 127.0.0.1 --port 5198"
     )
-    REPO = ("/Users/n/dev/rally-hq/",)
+    REPO = ("/Users/n/dev/shop-hq/",)
 
     def test_repo_path_containing_codex_is_not_read_as_a_client(self) -> None:
         self.assertTrue(sr._is_client(self.CMD))          # the bug
@@ -274,14 +274,14 @@ class ClientScanTests(unittest.TestCase):
 
     def test_a_native_binary_run_from_a_codex_branch_worktree_is_not_a_client(self) -> None:
         """Measured 2026-09-24: workerd and esbuild under
-        `.worktrees/codex/apple-tv-release-ready-20260921/node_modules/`. The
+        `.worktrees/codex/release-ready-20260921/node_modules/`. The
         executable IS the worktree path, so the branch name sat in token 0,
         which is never dropped — and the tree the fix was for came back as
         `descendant_live_client`. Judged by the remainder after the worktree
         instead: the executable's own name, not the branch it sits under."""
-        wt = "/Users/n/dev/volley-watch/.worktrees/codex/apple-tv-release-ready-20260921"
+        wt = "/Users/n/dev/tv-app/.worktrees/codex/release-ready-20260921"
         prefixes = (
-            "/Users/n/dev/volley-watch", "/Users/n/dev/volley-watch/", wt, wt + "/",
+            "/Users/n/dev/tv-app", "/Users/n/dev/tv-app/", wt, wt + "/",
             "/Users/n/.claude", "/Users/n/.codex",
         )
         workerd = f"{wt}/node_modules/@cloudflare/workerd-darwin-arm64/bin/workerd serve --binary"
@@ -425,7 +425,7 @@ class ParsingTests(unittest.TestCase):
         self.assertEqual(sr.local_port("http://localhost:5226/login?x=1"), 5226)
         self.assertEqual(sr.local_port("http://127.0.0.1:5230/"), 5230)
         self.assertEqual(sr.local_port("https://localhost/"), 443)
-        self.assertIsNone(sr.local_port("https://rallyhq.app/"))
+        self.assertIsNone(sr.local_port("https://shop-hq.example/"))
         self.assertIsNone(sr.local_port("about:blank"))
         self.assertIsNone(sr.local_port("chrome-extension://abc/background.js"))
 
@@ -667,10 +667,10 @@ class DevServerPlanTests(_RepoFixture):
         self.assertEqual(kill, [])
         self.assertEqual(keep[0]["reason"], "ps_enumeration_failed")
 
-    WRANGLER_WT = "codex/apple-tv-release-ready-20260921"
+    WRANGLER_WT = "codex/release-ready-20260921"
 
     def _wrangler_tree(self, wt: Path, age: float = 2 * 86400 + 14 * 3600) -> dict:
-        """The 2026-09-24 volley-watch tree: wrangler (PPID 1) -> node cli.js ->
+        """The 2026-09-24 tv-app tree: wrangler (PPID 1) -> node cli.js ->
         two workerd runtimes (the older one at ~95% CPU and 888 MB) and an
         esbuild service. The worktree is a `codex/…` branch, which is what
         made the native binaries read as a client on the first dry run."""
@@ -873,7 +873,7 @@ class StackPlanTests(_RepoFixture):
     def test_a_repo_with_no_supabase_never_stops_another_repos_stack(self) -> None:
         """The blocking scope bug. `docker ps` is machine-wide while the locks
         and worktrees are this repo's, so an unqualified rule let a SessionEnd
-        in blog or dotfiles stop rally-hq's database."""
+        in blog or dotfiles stop shop-hq's database."""
         # This fixture repo declares no project_id anywhere.
         self.stub_docker(
             self._stack("someone-elses-project"),
@@ -885,7 +885,7 @@ class StackPlanTests(_RepoFixture):
 
     def test_reap_now_sweeps_what_the_hook_leaves_alone(self) -> None:
         """The operator-present path reaches a stack whose creating worktree has
-        since been reset — measured, `rally-bloom-journey-20260910` is in no
+        since been reset — measured, `shop-checkout-journey-20260910` is in no
         config.toml on disk."""
         self.stub_docker(
             self._stack("orphaned-by-a-reset"),
@@ -905,16 +905,16 @@ class StackPlanTests(_RepoFixture):
         self.assertEqual(keep[0]["reason"], "claimed_by_live_session_or_main")
 
     def test_a_short_project_id_does_not_steal_a_longer_ones_containers(self) -> None:
-        """"hq" is a suffix of "supabase_db_rally-hq". Longest project wins."""
+        """"hq" is a suffix of "supabase_db_shop-hq". Longest project wins."""
         self.set_project_id(self.root, "main-proj")
-        names = self._stack("rally-hq") + self._stack("hq")
+        names = self._stack("shop-hq") + self._stack("hq")
         old = time.time() - 4 * self.DAY
         self.stub_docker(
-            names, {"supabase_db_rally-hq": old, "supabase_db_hq": old}
+            names, {"supabase_db_shop-hq": old, "supabase_db_hq": old}
         )
         stop, _keep = self.plan_stacks()
         by_project = {r["project"]: r["containers"] for r in stop}
-        self.assertCountEqual(by_project["rally-hq"], self._stack("rally-hq"))
+        self.assertCountEqual(by_project["shop-hq"], self._stack("shop-hq"))
         self.assertCountEqual(by_project["hq"], self._stack("hq"))
 
 
@@ -1191,7 +1191,7 @@ class TabPlanTests(unittest.TestCase):
         self._serve([
             {"id": "A", "type": "page", "url": f"http://localhost:{dead}/one"},
             {"id": "B", "type": "page", "url": f"http://127.0.0.1:{dead}/two"},
-            {"id": "C", "type": "page", "url": "https://rallyhq.app/"},
+            {"id": "C", "type": "page", "url": "https://shop-hq.example/"},
         ])
         close, _keep = sr.plan_tabs()
         self.assertCountEqual([r["id"] for r in close], ["A", "B"])
@@ -1478,7 +1478,7 @@ class CliTests(_RepoFixture):
         """The 2026-09-24 chain through the real CLI: wrangler.js (PPID 1) ->
         node cli.js -> workerd, no lock on the worktree. Before the fix this
         printed `dev servers to SIGTERM (0)` and `keeping (0)`."""
-        wt = self.add_worktree("codex/apple-tv-release-ready-20260921")
+        wt = self.add_worktree("codex/release-ready-20260921")
         _write_fake(self.bin, "ps", (
             'echo "1 0 10:00:00 5000 /sbin/launchd"\n'
             f'echo "22907 1 62:28:25 3408 node {wt}/node_modules/wrangler/bin/wrangler.js'
@@ -1607,7 +1607,7 @@ class CliTests(_RepoFixture):
         """Root first so wrangler's own teardown runs; then each descendant,
         because workerd does not die with its parent on its own."""
         self.isolate_in_process()
-        wt = self.add_worktree("codex/apple-tv-release-ready-20260921")
+        wt = self.add_worktree("codex/release-ready-20260921")
         procs = {
             1: proc(0, "/sbin/launchd"),
             22907: proc(1, f"node {wt}/node_modules/wrangler/bin/wrangler.js pages dev ./out --port 8773", rss_kb=3408),
@@ -1638,7 +1638,7 @@ class CliTests(_RepoFixture):
         """Run an in-process reap over the wrangler tree with signals stubbed
         and `still_running` answered by `running`; return the log."""
         self.isolate_in_process()
-        wt = self.add_worktree("codex/apple-tv-release-ready-20260921")
+        wt = self.add_worktree("codex/release-ready-20260921")
         procs = {
             1: proc(0, "/sbin/launchd"),
             22907: proc(1, f"node {wt}/node_modules/wrangler/bin/wrangler.js pages dev ./out --port 8773", rss_kb=3408),

@@ -302,7 +302,7 @@ def backdate(path: Path) -> None:
 
 class NestedArtifactTests(_RepoFixture):
     """ARTIFACT_DIRS entries are worktree-relative paths, matched at exactly that
-    location. Measured 2026-09-07: minder redirects Xcode DerivedData into
+    location. Measured 2026-09-07: ios-app redirects Xcode DerivedData into
     `.artifacts/derived-data` under each worktree — 127 GB across 67 worktrees,
     98 GB of it idle past the gate — and `report` said "artifact dirs to delete
     (0)" because the tuple only knew root-level names."""
@@ -536,7 +536,7 @@ class StdinPayloadTests(unittest.TestCase):
 
 class DerivedDataByContents(unittest.TestCase):
     """The name of an Xcode build cache is whatever the session chose; the
-    contents are not. Regression for minder 2026-09-18, where the literal
+    contents are not. Regression for ios-app 2026-09-18, where the literal
     `.artifacts/derived-data` entry matched none of the 16 real caches on disk
     and the reaper reported "artifact dirs to delete (0)" against 17.23 GB."""
 
@@ -560,7 +560,7 @@ class DerivedDataByContents(unittest.TestCase):
             (self.artifacts / name / child).mkdir(parents=True, exist_ok=True)
 
     def test_catches_caches_under_any_name(self) -> None:
-        # Every name here was on disk in minder, and the literal entry missed
+        # Every name here was on disk in ios-app, and the literal entry missed
         # all of them.
         for name in (
             "DerivedData",
@@ -581,12 +581,12 @@ class DerivedDataByContents(unittest.TestCase):
                 )
 
     def test_spares_evidence_including_build_named_captures(self) -> None:
-        # All observed in minder, all kept. The captures dirs carry "build" in
+        # All observed in ios-app, all kept. The captures dirs carry "build" in
         # the name, so a substring rule would have destroyed device evidence,
         # and the .xcarchive holds the only dSYMs for a shipped build.
         self._make("nitpick-copy-build25-verified-captures", ("frames",))
         self._make("remediation-unit.xcresult", ("Data",))
-        self._make("Minder-1.0-build37.xcarchive", ("dSYMs", "Products"))
+        self._make("App-1.0-build37.xcarchive", ("dSYMs", "Products"))
         self._make("build-results", ("reports",))
         self._make("remediation-phone-backup", ("AppGroup", "Documents", "Library"))
         self.assertEqual(self.reaper.derived_data_children(str(self.root)), ())

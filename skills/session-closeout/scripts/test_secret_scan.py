@@ -65,7 +65,7 @@ class SecretScanTest(unittest.TestCase):
         assigned = rand(40)
         bearer = rand(48)
         side_key = "gh" + "p_" + "A1b2C3d4E5f6G7h8I9j0" + "K1l2M3n4O5p6Q7r8S9t0"[:16]
-        self.write("s1", f"key is {prefix_key}", f"env: MY_SERVICE_TOKEN={assigned} USER=nino",
+        self.write("s1", f"key is {prefix_key}", f"env: MY_SERVICE_TOKEN={assigned} USER=me",
                    f"curl -H 'Authorization: Bearer {bearer}' https://x.test")
         side = self.project / "s1" / "tool-results"
         side.mkdir(parents=True)
@@ -166,7 +166,7 @@ class SecretScanTest(unittest.TestCase):
                    "ANTHROPIC_API_KEY=$(with-secret 'Anthropic x')",
                    "API_KEY=op://Developer Secrets/Item/credential",
                    "export GH_TOKEN=${GH_TOKEN}",
-                   f"QUANTIFAI_KEYRING_SERVICE=svc{rand(20)}",
+                   f"EXAMPLE_KEYRING_SERVICE=svc{rand(20)}",
                    f"VITE_SUPABASE_ANON_KEY=ey{rand(40)}",
                    f"PUBLIC_SUPABASE_PUBLISHABLE_DEFAULT_KEY=sb{rand(40)}",
                    f"TURNSTILE_SITE_KEY=0x{rand(24)}",

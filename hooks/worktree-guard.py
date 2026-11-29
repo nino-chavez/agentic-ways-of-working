@@ -772,7 +772,7 @@ def suggest_worktree(repo_dir: str) -> str:
     #
     # Worktrees live INSIDE the repo at .worktrees/<branch> (2026-07-22): the
     # earlier ../<repo>-wt-* sibling convention scattered per-session folders
-    # across the parent directory (film-room accumulated five). `.worktrees/`
+    # across the parent directory (one repo accumulated five). `.worktrees/`
     # is ignored machine-wide via the dotfiles-managed ~/.config/git/ignore
     # (git's default excludes path), so the main checkout's status stays clean.
     branch = f"wt-{time.strftime('%m%d-%H%M%S')}"

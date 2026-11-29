@@ -65,7 +65,7 @@ Modes (argv[1]):
   reap-now — hand-run reap: the same gates and the same deletions as `reap`,
              but no throttle and no wall-clock budget, like `report`. For the
              reclaim a hook run cannot fit: 22 idle DerivedData trees totalling
-             98 GB under minder's worktrees would never clear in 15s windows,
+             98 GB under ios-app's worktrees would never clear in 15s windows,
              and each hook pass that plans past the budget deletes nothing and
              stamps the repo for six hours. Optional argv[2] names the repo.
   report  — dry run: prints what it WOULD do, with sizes. Never deletes.
@@ -198,8 +198,8 @@ ARTIFACT_DIRS = (
     "dist",
     "build",
     ".venv",
-    # Xcode DerivedData redirected into the worktree (minder's build setup).
-    # Measured 2026-09-07: 67 of minder's 170 worktrees carried it, 127 GB, of
+    # Xcode DerivedData redirected into the worktree (ios-app's build setup).
+    # Measured 2026-09-07: 67 of ios-app's 170 worktrees carried it, 127 GB, of
     # which 98 GB across 22 trees was idle past the 48h gate — and the reaper
     # reported "artifact dirs to delete (0)" because it only knew root names.
     ".artifacts/derived-data",
@@ -207,7 +207,7 @@ ARTIFACT_DIRS = (
 )
 
 # Xcode DerivedData is identified by CONTENTS, not by name, because the name is
-# whatever the session that ran the build chose. Measured in minder 2026-09-18:
+# whatever the session that ran the build chose. Measured in ios-app 2026-09-18:
 # `.artifacts/derived-data` (added 2026-09-07 for this exact repo) matched none
 # of the 16 build caches actually on disk — they were named DerivedData,
 # deriveddata-central-mount, DerivedData-preferences-final-r2,
@@ -530,8 +530,8 @@ def recently_touched(path: str, hours: float, prune: tuple[str, ...] = ()) -> bo
     of the deciding case is a FULL walk. Measured 2026-08-03 on this machine
     (warm cache), which is why FIND_TIMEOUT of 10s is not tight:
 
-        rally-hq/node_modules        79,111 files   974 MB   full walk 0.40s
-        creative-floors/node_modules 78,452 files   971 MB   full walk 0.47s
+        shop-hq/node_modules        79,111 files   974 MB   full walk 0.40s
+        marketing-site/node_modules  78,452 files   971 MB   full walk 0.47s
         local-meeting-notes target/  41,646 files   8.5 GB   full walk 0.22s
 
     Size is nearly irrelevant; file COUNT is the cost, and a Rust target/ is
@@ -875,8 +875,8 @@ def cmd_reap(payload: dict, now: bool = False) -> None:
     nothing else: every safety gate in plan() and the pre-delete re-checks below
     still apply. The budget exists to fit under a hook harness timeout, and a
     hand-run has none — the same reasoning that already exempts `report`. The
-    deletion this was added for (98 GB of idle DerivedData across 22 minder
-    worktrees) does not fit 15s windows: rmtree is unbounded, and minder's hook
+    deletion this was added for (98 GB of idle DerivedData across 22 ios-app
+    worktrees) does not fit 15s windows: rmtree is unbounded, and ios-app's hook
     runs were already truncating with nothing freed and stamping the repo for
     six hours (log 2026-09-04, elapsed=5.2s, "stamped anyway (no progress)") —
     the removal gate below needs REMOVE_TIMEOUT of headroom, which a 170-entry

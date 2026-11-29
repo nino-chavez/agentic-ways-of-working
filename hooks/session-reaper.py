@@ -6,7 +6,7 @@ and connector-reaper.py (orphaned MCP connector processes). Those two cover
 what an ended agent session leaves on DISK and in its CONNECTOR tree. This one
 covers what it leaves RUNNING: dev servers, browser tabs, and database stacks.
 
-Measured 2026-09-11 in ~/Workspace/dev/apps/rally-hq — the case this exists to
+Measured 2026-09-11 in ~/Workspace/dev/apps/shop-hq — the case this exists to
 catch, all of it left by sessions that had already ended:
 
   dev servers   Seven `vite dev` processes started from .worktrees/wave/*,
@@ -35,7 +35,7 @@ Three independent actions, each separately gated and separately dry-runnable:
   2. browser tabs — close page targets whose URL points at a local port that
      is not listening. Over CDP, one target at a time. The browser process is
      never signalled and the profile directory is never touched (that profile
-     holds Nino's logins, and browse-profile-guard.py protects it).
+     holds the operator's logins, and browse-profile-guard.py protects it).
      Tab URLs print through redact_url(): query values, token-shaped path
      segments, fragment and userinfo are blanked before `report` output or
      the reap log (a path token under 16 characters is not caught).
@@ -217,7 +217,7 @@ ALL_ACTIONS = ("dev", "tabs", "stacks")
 # This used to be a substring list, ("vite dev", "next dev", "astro dev",
 # "wrangler dev"), AND-ed with an argv[0] set — and "wrangler dev" in that list
 # never matched anything wrangler actually runs as. Measured 2026-09-24 in
-# apps/volley-watch: pid 22907 `node .../node_modules/wrangler/bin/wrangler.js
+# apps/tv-app: pid 22907 `node .../node_modules/wrangler/bin/wrangler.js
 # pages dev ... --port 8773`, PPID 1, up 2 days 14 hours, with its workerd
 # child (pid 22916, argv0 `workerd`, outside the argv[0] set) at ~95% CPU and
 # 888 MB the whole time. `report` listed it neither to kill nor to keep: the
@@ -672,14 +672,14 @@ def _client_text(command: str, strip_prefixes: tuple[str, ...]) -> str:
     so quietly switch the dev-server action off:
 
       1. A repo path. pid 30300's argv was `node
-         /Users/nino/.../rally-hq/.worktrees/codex/bloom-application-journey/
+         /Users/me/.../shop-hq/.worktrees/codex/checkout-journey/
          node_modules/.bin/vite dev --port 5198` — which contains "codex", a
          BRANCH NAME. Its npm parent carried no path and was correctly read as
          an orphan, so the pass would have SIGTERMed half the process group.
       2. An agent's own plumbing, quoted inside a shell wrapper. The shell
          Claude's Bash tool wraps a command in survives as long as its child
-         does: `/bin/zsh -c source /Users/nino/.claude/shell-snapshots/….sh …
-         export CODEX_COMPANION_TRANSCRIPT_PATH=/Users/nino/.claude/projects/
+         does: `/bin/zsh -c source /Users/me/.claude/shell-snapshots/….sh …
+         export CODEX_COMPANION_TRANSCRIPT_PATH=/Users/me/.claude/projects/
          ….jsonl`. Both "claude" and "codex" are in there as DATA — and note
          the second one twice over, in the path AND in the VARIABLE NAME, which
          is why stripping paths alone did not fix it. Reparented to pid 1 after
@@ -691,14 +691,14 @@ def _client_text(command: str, strip_prefixes: tuple[str, ...]) -> str:
 
     THE FIRST TOKEN IS NEVER DROPPED, and that is the part that keeps this
     safe rather than clever. A real agent process can live inside one of these
-    directories — `/Users/nino/.codex/computer-use/Codex Computer Use.app/…` is
+    directories — `/Users/me/.codex/computer-use/Codex Computer Use.app/…` is
     running on this machine right now — and hiding its executable would hide
     a live client, which is the one direction that destroys work. Only what
     comes AFTER the executable is treated as noise.
 
     One refinement to that, measured 2026-09-24: a leading token that lives
     under a REPO path is judged by the part after the worktree, not the
-    whole. The volley-watch wrangler tree sat in `.worktrees/codex/apple-tv-
+    whole. The tv-app wrangler tree sat in `.worktrees/codex/
     release-ready-20260921/`, and its workerd and esbuild children are native
     binaries whose executable IS that path — so the branch name made both
     read as a Codex client, and the very tree this file was fixed to find was
@@ -853,7 +853,7 @@ def dev_server_trees(
     candidate that is not itself under another candidate.
 
     Why the root, and not the leaf or each match on its own. The measured
-    wrangler tree (2026-09-24, apps/volley-watch) was three deep and four wide:
+    wrangler tree (2026-09-24, apps/tv-app) was three deep and four wide:
     `wrangler.js pages dev` (pid 22907, PPID 1) -> `node --no-warnings
     .../wrangler-dist/cli.js pages dev` (22910) -> `workerd serve` (22916, the
     888 MB / 95% CPU leaf) plus a second `workerd serve` (21860). Every one of
@@ -1267,7 +1267,7 @@ def plan_tabs() -> tuple[list[dict], list[dict]]:
             close.append(row)
 
     # Chrome exits when its last page target closes, and ending the browser is
-    # the one thing this action must never do — the profile holds Nino's logins
+    # the one thing this action must never do — the profile holds the operator's logins
     # and browse-profile-guard.py exists to protect it. Keep one page back.
     if close and len(close) == len(pages):
         spared = close.pop()
@@ -1348,8 +1348,8 @@ def plan_stacks(cwd: str, cd: str, sweep: bool = False) -> tuple[list[dict], lis
     repo judge another repo's stacks. Traced before shipping: a SessionEnd in a
     repo with no supabase at all (blog, website-nc, dotfiles) reads every
     project_id as None, computes an EMPTY claimed set, and makes every stack on
-    the machine eligible — including `supabase_db_rally-hq` at any moment no
-    rally-hq session happens to be live. Volumes survive, so it is recoverable,
+    the machine eligible — including `supabase_db_shop-hq` at any moment no
+    shop-hq session happens to be live. Volumes survive, so it is recoverable,
     but it interrupts live work, and this hook fires on every session end in
     every repo.
 
@@ -1360,7 +1360,7 @@ def plan_stacks(cwd: str, cd: str, sweep: bool = False) -> tuple[list[dict], lis
     `reap-now` and `report` pass sweep=True, which drops the declaration
     requirement and keeps every other gate. That is the operator-present path,
     and it is the one that reaches a stack whose creating worktree has since
-    been reset — measured 2026-09-11, `rally-bloom-journey-20260910` appears in
+    been reset — measured 2026-09-11, `shop-checkout-journey-20260910` appears in
     no config.toml on disk, so the hook alone would never reclaim it.
 
     Uptime is `State.StartedAt`, not `Created`: a stack created four days ago
@@ -1417,7 +1417,7 @@ def plan_stacks(cwd: str, cd: str, sweep: bool = False) -> tuple[list[dict], lis
 
     def containers_of(project: str) -> list[str]:
         # Longest project wins, so a short id that is a suffix of a longer one
-        # ("hq" under "rally-hq") cannot steal the other's containers.
+        # ("hq" under "shop-hq") cannot steal the other's containers.
         out = []
         for n in names:
             owner = next(
@@ -1532,7 +1532,7 @@ def stop_stack(containers: list[str]) -> dict:
     back.
 
     Why the database is handled apart, measured 2026-09-25 (reap-now from
-    volley-watch, Docker Desktop's own logs): all of rally-bloom-journey went
+    tv-app, Docker Desktop's own logs): all of shop-checkout-journey went
     in one `docker stop -t 3`. Five services exited in about a second; Postgres
     did not finish its SIGINT shutdown in 3s and was force-killed. containerd
     then failed to clean up after it ("failed to clean up after shim
@@ -1540,7 +1540,7 @@ def stop_stack(containers: list[str]) -> dict:
     minutes — health checks timing out, internal calls missing deadlines,
     none of it in the 15 minutes before or after. The call outlived its 10s
     cap, so a stack that HAD stopped was logged `stop_stack_failed`, and the
-    next project's stop (rally-hq) never reached the daemon at all.
+    next project's stop (shop-hq) never reached the daemon at all.
 
     So:
       1. Every non-database service in one `docker stop -t DOCKER_STOP_GRACE`,
