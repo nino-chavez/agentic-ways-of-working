@@ -103,7 +103,8 @@ git-hooks/                    Local post-commit Claude review on commits worth r
 bin/merge-scan                How many agent pull requests merged with no person touching them
 tools/token-audit.py          Measure where your sessions actually spend tokens
 statusline.py                 Context-usage statusline — the /clear signal
-docs/                         Analysis & essays — token audit, session retention, substrate convergence
+docs/                         Analysis & essays — a working day, token audit, session retention,
+                              substrate convergence
 install.sh                    Symlinks it all into ~/.claude, links bin/ into ~/.local/bin, wires the hooks
 ```
 
@@ -170,6 +171,10 @@ The flag lives at `<project>/.claude/campsite-mode`, so each repo opts in indepe
 ```
 
 Point Codex at `adapters/AGENTS.md` or Gemini at `adapters/GEMINI.md` and the decision-bias, canonical-first, and worktree rules travel unchanged.
+
+## A working day
+
+[`docs/a-working-day.md`](docs/a-working-day.md) walks one day through this setup in order. Each step says what happens, which file here does it, the number behind it, and who else describes the same idea. It ends with what is not in this repository yet.
 
 ## What's deliberately not here
 
