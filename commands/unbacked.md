@@ -62,8 +62,9 @@ For each path:
    untracked link anywhere in the chain makes the wiring untracked. A folder link above a file is
    not part of that file's chain; rule 5 covers it.
 7. A skill is a folder, and its content is every file in that folder. Leave out generated files
-   such as `__pycache__` and `.DS_Store`. If any remaining file has no tracked copy, the whole skill
-   takes that file's state, and its row names the files.
+   such as `__pycache__` and `.DS_Store`. Handle a file git ignores as the Content step says:
+   named, never counted. If any remaining file has no tracked copy, the whole skill takes that
+   file's state, and its row names the files.
 
 Then give each extension one state. Decide the content first, the wiring second.
 
@@ -71,9 +72,12 @@ Then give each extension one state. Decide the content first, the wiring second.
 skill, apply this to each file in its folder, and let the worst result stand.
 
 - Git tracks the real file: the content is safe. Go on to the wiring.
-- The real file is inside a git working tree, but git does not track it (never added, or ignored).
-  The state is **Untracked file** for a plain file, or **Target untracked** for a link. It does
-  not matter whether the link itself is tracked.
+- The real file is inside a git working tree and was never added. The state is **Untracked file**
+  for a plain file, or **Target untracked** for a link. It does not matter whether the link itself
+  is tracked.
+- Git ignores the real file (`git check-ignore -q <path>` succeeds). Someone left it out on purpose,
+  and it may hold a secret. It gets no state and no row. Name it in a line under the tables as
+  ignored, with no copy in git, and propose nothing for it.
 - No git working tree is around the real file: the state is **Outside git**, for a plain file and
   for a link alike.
 
@@ -129,7 +133,7 @@ folder links in a `~/.claude` that is not under git are one row.
 A tracked script that creates a link does not make the link tracked. Keep the state Pointer
 untracked, count it under wiring only, and name the script in its row as what rebuilds it.
 
-If nothing is unbacked and no link is broken, say so in one line and stop.
+If nothing is unbacked, no link is broken and no file is ignored, say so in one line and stop.
 
 ## What to propose
 
@@ -151,5 +155,8 @@ pick" and "Change nothing". Apply only what the answer covers.
 - **Removing an unused item whose content is at risk:** nothing else holds a copy, so removal cannot
   be undone from git. Move the file to the system trash where one exists, not a permanent delete,
   and say where it went. Removing an unused link whose target is tracked loses only the link.
+
+Never run `git add -f`. Never propose adding a file that git ignores, or one whose name or place
+suggests a credential, such as `.env`, a key or a token. Say that it exists and leave it.
 
 After applying, run steps 1 and 2 again for the items you changed and report their new state.
