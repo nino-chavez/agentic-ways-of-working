@@ -98,11 +98,13 @@ hooks/                        anti-hesitation, campsite, blueprint-session-start
                               output-trim, worktree-reaper, connector-reaper, session-reaper,
                               process-argv-guard
                               (each docstring carries its measurements)
-git-hooks/                    Local post-commit Claude review on commits worth reviewing
+git-hooks/                    Local post-commit Claude review on commits worth reviewing; a secret scan
+                              and an opt-in names guard that run before a commit lands
+bin/merge-scan                How many agent pull requests merged with no person touching them
 tools/token-audit.py          Measure where your sessions actually spend tokens
 statusline.py                 Context-usage statusline — the /clear signal
 docs/                         Analysis & essays — token audit, session retention, substrate convergence
-install.sh                    Symlinks it all into ~/.claude and wires the hooks
+install.sh                    Symlinks it all into ~/.claude, links bin/ into ~/.local/bin, wires the hooks
 ```
 
 ### Skills
@@ -133,6 +135,16 @@ The `blueprint-*` suite (`research`, `prototype`, `docs`, `validate`, `deploy`, 
 The Claude Code hooks above fire inside a session. [`git-hooks/`](git-hooks/) is the other direction: a git `post-commit` hook that runs a focused Claude review *after* a commit — but only on the commits worth it (a configurable line threshold, or a touched sensitive path like `auth/` or `*.sql`). It's the local-first answer to a PR-gated review action: no PR required, async so the commit returns instantly, and billed to your Claude subscription rather than a metered API key (it unsets `ANTHROPIC_API_KEY` before calling `claude`). Merge commits and rebase replays are skipped so a ten-commit rebase doesn't fan out ten reviews. A second hook, `prepare-commit-msg`, adds an `Agent-Session: claude:<id>` or `codex:<id>` trailer to each commit an agent makes. The commit then leads back to its transcript, which never leaves the machine. Self-contained with its own `install.sh` — see [`git-hooks/README.md`](git-hooks/README.md).
 
 `git-hooks/` is the only copy of these files: a consumer (a dotfiles repo, say) vendors this repository as a submodule and symlinks into this folder instead of carrying its own, so a fix lands here once and reaches every consumer on its next submodule bump (git runs a hook through a symlink chain, so `core.hooksPath` can point at the links; decided 2026-10-21 after a private copy had drifted from this one for three months).
+
+Two checks run before a commit lands. [`pre-commit-secret-scan`](git-hooks/pre-commit-secret-scan) blocks a staged provider key. [`public-content-guard.py`](git-hooks/public-content-guard.py) blocks a name you listed: a client, a private repository, a home path. A secret scan does not catch those, and a pushed commit stays public. Your list lives outside the repo, in `~/.config/public-content-guard/markers.txt`, and a repo opts in by tracking a `.public-content-guard` file. This repository opts in. Run `public-content-guard.py --range origin/main..HEAD` before the first push of a branch, because the hook reads only the staged change.
+
+### Command-line tools
+
+[`bin/merge-scan`](bin/merge-scan) asks GitHub, read-only, how many of the pull requests your agents opened were merged with no person reviewing, commenting or merging them, and how many were later reverted. It needs the GitHub CLI, signed in. Read its header before trusting a number: the count is a floor, and review that happens in the chat before a pull request exists is invisible to it.
+
+```bash
+merge-scan --days 30 --samples 5
+```
 
 ## In practice
 

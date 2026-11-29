@@ -1,0 +1,8 @@
+# This repository is public. The presence of this file opts it in to
+# git-hooks/public-content-guard.py, which blocks a commit that adds a name
+# from the committer's own private marker list. Data only; nothing here runs.
+#
+#   allow: some phrase       a phrase that is fine in this repo
+#   allow-path: some/glob    paths the guard skips
+
+allow: nino chavez   # the public handle that owns this repository

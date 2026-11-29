@@ -6,8 +6,9 @@
 #   1. Symlinks skills/  -> ~/.claude/skills/
 #   2. Symlinks commands/ -> ~/.claude/commands/
 #   3. Symlinks hooks/    -> ~/.claude/hooks/
-#   4. Registers the hooks in ~/.claude/settings.json (backed up first)
-#   5. Tells you how to point your harness's rules file at principles/working-style.md
+#   4. Symlinks bin/      -> ~/.local/bin/  (command-line tools; AWW_BIN_DIR overrides)
+#   5. Registers the hooks in ~/.claude/settings.json (backed up first)
+#   6. Tells you how to point your harness's rules file at principles/working-style.md
 #
 # Symlinks (not copies) so `git pull` updates everything in place. Pass --copy
 # to copy instead. Nothing here touches secrets. Hooks are stdlib-only; the one
@@ -49,6 +50,29 @@ done
 
 head "Statusline -> $CLAUDE_DIR/statusline.py"
 place "$REPO_DIR/statusline.py" "$CLAUDE_DIR/statusline.py"
+
+BIN_DIR="${AWW_BIN_DIR:-$HOME/.local/bin}"
+head "Command-line tools -> $BIN_DIR"
+# place() replaces whatever is at the destination. That is right inside
+# ~/.claude and wrong in a shared bin folder, where a same-named command may be
+# someone else's. So this step only creates, or refreshes its own link or copy.
+for f in "$REPO_DIR"/bin/*; do
+  [[ -f "$f" ]] || continue
+  dest="$BIN_DIR/$(basename "$f")"
+  if [[ -L "$dest" && "$(readlink "$dest")" == "$f" ]] || { [[ -f "$dest" && ! -L "$dest" ]] && cmp -s "$f" "$dest"; }; then
+    say "$(basename "$dest") (already in place)"
+  elif [[ -e "$dest" || -L "$dest" ]]; then
+    say "SKIP $(basename "$dest"): $dest exists and did not come from here. Move it aside and re-run."
+  else
+    mkdir -p "$BIN_DIR"
+    if [[ "$MODE" == "copy" ]]; then cp "$f" "$dest"; else ln -s "$f" "$dest"; fi
+    say "$(basename "$dest")"
+  fi
+done
+case ":$PATH:" in
+  *":$BIN_DIR:"*) ;;
+  *) say "note: $BIN_DIR is not on your PATH; add it to run these by name" ;;
+esac
 
 head "Wiring hooks into settings.json"
 SETTINGS="$CLAUDE_DIR/settings.json"
