@@ -64,15 +64,16 @@ For each path:
 6. A chain is a link that points at another link. The last target decides the content, and one
    untracked link anywhere in the chain makes the wiring untracked. A folder link above a file is
    not part of that file's chain; rule 5 covers it.
-7. A skill is a folder. Its state comes from `SKILL.md` and from every other file in the folder
-   that git does not ignore. Leave out generated files such as `__pycache__` and `.DS_Store`. Give
-   each of those files a state by the rules below, and let the most serious one stand for the
-   skill: content at risk comes ahead of Pointer untracked, which comes ahead of Tracked. The row
-   names the files behind that state. If those files have different states, the row gives each
-   file its own; the skill still counts once.
-8. If a skill's `SKILL.md` is itself ignored, the skill's state is Ignored. Any other ignored file
-   in a skill folder does not change the skill's state. Name it in a line under the tables, as
-   ignored and not in git.
+7. A skill is a folder. Its state comes from `SKILL.md` and from every other file in the folder,
+   except three kinds: files git ignores, files whose name suggests a credential (such as `.env`, a
+   key or a token), and generated files such as `__pycache__` and `.DS_Store`. Give each remaining
+   file a state by the rules below, and let the most serious one stand for the skill: content at
+   risk comes ahead of Pointer untracked, which comes ahead of Tracked. The row names the files
+   behind that state. If those files have different states, the row gives each file its own; the
+   skill still counts once.
+8. If a skill's `SKILL.md` is itself ignored, the skill's state is Ignored. Any other ignored or
+   credential-named file in a skill folder does not change the skill's state. Name it in a line
+   under the tables, as not in git and left alone.
 
 Then give each extension one state; only a skill can show more than one (rule 7). Decide the
 content first, the wiring second.
@@ -132,12 +133,12 @@ Order the rows by what is at stake:
 
 1. **Content at risk and used.** The top commit candidates: something relied on, with no way to
    recover it.
-2. **Content at risk and unused.** The top removal candidates.
+2. **Content at risk and unused.** The top removal candidates, for the person to act on.
 3. **Content at risk, usage unknown.**
 4. **Wiring only.** Every Pointer untracked link.
 
 An Ignored row keeps its place in this order. Its action reads "ignored on purpose, nothing
-proposed", not commit or remove.
+proposed".
 
 When several links share one cause, report them as one row that names the cause and the count. Four
 folder links in a `~/.claude` that is not under git are one row.
@@ -152,19 +153,21 @@ If nothing is unbacked and no link is broken, say so in one line and stop.
 Ask one question that covers every proposal. Offer "Back up the used ones (recommended)", "Let me
 pick" and "Change nothing". Apply only what the answer covers.
 
-Two rules come before all the others:
+Three rules come before all the others:
 
+- **This command only adds files to git. It never removes anything.** An unused item with no copy
+  is a removal candidate in the report, and that is advice. The person removes it, or `/doctor`
+  proposes it.
 - **A file git ignores, or one named like a credential:** propose nothing. This covers any file
   whose name or place suggests a credential, such as `.env`, a key or a token, whatever its state.
-  Do not propose adding it and do not propose removing it. Say that it exists and has no copy in
-  git, and leave it. Never run `git add -f`.
-- **A folder that holds such a file:** never propose removing the folder, even when the extension
-  is unused. Say why.
+  Say that it exists and has no copy in git, and leave it.
+- **Add files one at a time, by name.** Never `git add` a folder, never use a pattern, and never
+  run `git add -f`. To back up a skill, add each file its row names, and nothing else in the folder.
 
 Then, by scope and state:
 
 - **User scope, inside a git working tree** (Untracked file, or a Pointer untracked link that was
-  never added): propose `git add` for it, then the commit after confirmation.
+  never added): propose `git add` for each named file, then the commit after confirmation.
 - **User scope, Target untracked:** the file to add is the target, in the repository that holds the
   target. Propose that `git add`, then the commit after confirmation.
 - **User scope, Outside git:** there is nothing to add it to. Say so, and name the two usual fixes:
@@ -176,8 +179,5 @@ Then, by scope and state:
   link, name the script and say the wiring can be rebuilt from it.
 - **Project scope, any state:** leave it as an ordinary working-tree change. The person reviews and
   commits it. Never commit it yourself.
-- **Removing an unused item whose content is at risk:** nothing else holds a copy, so removal cannot
-  be undone from git. Move it to the system trash where one exists, not a permanent delete, and say
-  where it went. Removing an unused link whose target is tracked loses only the link.
 
 After applying, run steps 1 and 2 again for the items you changed and report their new state.
