@@ -57,24 +57,37 @@ For each path:
 5. A link to a folder counts once, as that one link. Judge each file reached through it by its own
    entry in the repository the folder lives in. Do not mark those files Pointer untracked because
    the folder link above them is.
+6. When links chain, the last target decides the content. One untracked link anywhere in the chain
+   makes the wiring untracked.
+7. A skill is a folder. Judge it by its `SKILL.md`, and note any other file in the folder that git
+   does not track.
 
-Then give each extension one state:
+Then give each extension one state. Decide the content first, the wiring second.
 
-- **Tracked.** A real file that git tracks, or a tracked link whose target is tracked.
-- **Untracked file.** A real file inside a git working tree that git does not track: never added, or
-  ignored.
-- **Pointer untracked.** A link whose target git tracks, while the link itself is not tracked. It was
+**Content.** Find the real file: the path itself, or the last target if the path is a link.
+
+- Git tracks the real file: the content is safe. Go on to the wiring.
+- The real file is inside a git working tree, but git does not track it (never added, or ignored).
+  The state is **Untracked file** for a plain file, or **Target untracked** for a link. It does
+  not matter whether the link itself is tracked.
+- No git working tree is around the real file: the state is **Outside git**, for a plain file and
+  for a link alike.
+
+**Wiring.** This applies only when the content is safe.
+
+- The path is a plain file, or a link that git tracks: the state is **Tracked**.
+- The path is a link that git does not track: the state is **Pointer untracked**. Either it was
   never `git add`ed, or it sits in a folder outside every git working tree, such as a `~/.claude`
   that is not under git. Judge the wiring, not only the target.
-- **Target untracked.** The link is tracked, but it resolves to a file its repository does not track.
-- **Outside git.** A real file with no git working tree around it, or a link whose target has none.
 
-Every state except Tracked counts as unbacked. Use these state names as written; a link whose target
-exists is not a broken link.
+Every state except Tracked counts as unbacked. Use these state names as written.
 
 The states are not equally serious. In **Untracked file**, **Target untracked** and **Outside git**
 the content has no copy. In **Pointer untracked** the content is safe and only the wiring is at
 risk: the name under which a session finds it.
+
+A link whose target does not exist is a broken link. The session cannot load it, so it is not in
+the list and has no state. Mention each one in a line under the table: that loss already happened.
 
 ## Step 3: add usage
 
@@ -91,7 +104,8 @@ If `/doctor` already ran in this session, use its usage findings in place of the
 
 Lead with content at risk: how many extensions were checked, how many have no copy anywhere, and
 how many of those are in use. Then say, as a separate number, how many have only their wiring at
-risk. Never add the two into one headline figure. Then list only the unbacked ones in a table: name,
+risk. Never add the two into one headline figure. Build the tables first, and take every number in
+the lead from their rows. Then list only the unbacked ones in a table: name,
 kind, scope, state, usage, and the recommended action. Give the tracked ones as a count.
 
 Order the table by what is at stake:
