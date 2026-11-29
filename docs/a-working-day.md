@@ -204,10 +204,10 @@ them.
 repository, it logs one row: not this, use that, and where the rule lives.
 Later sessions on that kind of work start with the row.
 
-**In this repository.** The
-[`correction-band`](../mods/correction-band/) mod notices a prompt shaped like
-a correction and offers to log it. The command that writes the row is not here
-yet.
+**In this repository.** [`bin/correction-log`](../bin/correction-log) writes
+the row. The [`correction-band`](../mods/correction-band/) mod notices a prompt
+shaped like a correction and offers to log it. Showing the rows to a later
+session is the briefing script's job, and that script is not here.
 
 **The number.** 169 corrections were logged as of 2026-11-29.
 
@@ -229,7 +229,10 @@ agent briefed.
 agent watches or reads it, checks its claims at their sources, compares it with
 what runs here, and logs one row: adopt, skip or open, and what changed.
 
-**In this repository.** Not here yet.
+**In this repository.** [`bin/seen`](../bin/seen) keeps the list. `seen <link>`
+finds an earlier row across a link's common spellings, `seen add` logs the
+verdict, and `seen hook` shows an agent the earlier rows when a link comes back.
+The watching, reading and checking before the row are not in the script.
 
 **The number.** The list has 142 rows. 71 record an outcome: 30 changed
 something here, 28 changed nothing and 13 are open. The other 71 record only
@@ -248,16 +251,20 @@ This page comes from that list. Every outside voice above is a row in it.
   as [`git-hooks/README.md`](../git-hooks/README.md) describes.
 - **The two counts under Finish.** The installer links `merge-scan` and
   `stop-scan` into `~/.local/bin`, unless a file of that name is already there.
+- **The two logs under Correct and Compare.** The installer links
+  `correction-log` and `seen` the same way. With no settings they keep their
+  rows in a file on your machine. Each header says how to publish the rows to a
+  repository of yours.
 
 ## What is not here yet
 
 - The script that briefs a session at its start.
-- The command that logs a correction, and the one that logs a judged source.
 - The three levels of checking as a table, and the rule for when a task counts
   as finished.
 
-Several numbers on this page come from those. Until they are published, you
-can run the two counts under Finish on your own work and not the rest.
+The rate under Start comes from a count that is not here either. On your own
+work you can run the two counts under Finish and keep the two logs under
+Correct and Compare.
 
 ## How the numbers and attributions were made
 
