@@ -6,11 +6,12 @@ description: Find skills, commands, hooks and agent definitions that no git repo
 
 Check whether each extension this session can load is backed by version control.
 
-An extension here is a skill (a task-specific instruction file), a custom command, a hook (a script
-that runs automatically on an event), or an agent definition. An unbacked one is present and loadable
-right now. It would be gone, with no error, no log entry and nothing to `git diff`, if the file were
-lost, the machine changed, or a careless `git clean` ran. Sometimes only a link is unbacked: the
-content is safe in a repository, and what would be lost is the name a session finds it under.
+An extension here is a skill (a folder holding a task-specific instruction file), a custom command,
+a hook (a script that runs automatically on an event), or an agent definition. An unbacked one is
+present and loadable right now. It would be gone, with no error, no log entry and nothing to `git
+diff`, if the file were lost, the machine changed, or a careless `git clean` ran. Sometimes only a
+link is unbacked: the content is safe in a repository, and what would be lost is the name a session
+finds it under.
 
 Claude Code's built-in `/doctor` reports which extensions go unused and what they cost. It does not
 report whether they are backed up. This command checks only that, so run it beside `/doctor`, not in
@@ -63,11 +64,18 @@ For each path:
 6. A chain is a link that points at another link. The last target decides the content, and one
    untracked link anywhere in the chain makes the wiring untracked. A folder link above a file is
    not part of that file's chain; rule 5 covers it.
-7. A skill is a folder, and its content is every file in that folder. Leave out generated files
-   such as `__pycache__` and `.DS_Store`. If any remaining file is not tracked, the skill counts as
-   content at risk, and its row names each such file with its state.
+7. A skill is a folder. Its state comes from `SKILL.md` and from every other file in the folder
+   that git does not ignore. Leave out generated files such as `__pycache__` and `.DS_Store`. Give
+   each of those files a state by the rules below, and let the most serious one stand for the
+   skill: content at risk comes ahead of Pointer untracked, which comes ahead of Tracked. The row
+   names the files behind that state. If those files have different states, the row gives each
+   file its own; the skill still counts once.
+8. If a skill's `SKILL.md` is itself ignored, the skill's state is Ignored. Any other ignored file
+   in a skill folder does not change the skill's state. Name it in a line under the tables, as
+   ignored and not in git.
 
-Then give each extension one state. Decide the content first, the wiring second.
+Then give each extension one state; only a skill can show more than one (rule 7). Decide the
+content first, the wiring second.
 
 **Content.** Find the real file: the path itself, or the last target if the path is a link. Apply
 the first of these that fits.
@@ -144,26 +152,32 @@ If nothing is unbacked and no link is broken, say so in one line and stop.
 Ask one question that covers every proposal. Offer "Back up the used ones (recommended)", "Let me
 pick" and "Change nothing". Apply only what the answer covers.
 
-- **An Ignored item, at either scope:** propose nothing, whatever the rules below say. Say that it
-  has no copy in git and that it was ignored on purpose. Whether to keep a copy somewhere else is
-  the person's call.
-- **A user-scope item inside a git working tree:** propose `git add` for it, then the commit after
-  confirmation. For a link in the Target untracked state, the file to add is its target, in the
-  repository that holds the target.
-- **A real file at user scope, outside any git working tree:** there is nothing to add it to. Say
-  so, and name the two usual fixes: move the file into a repository the person already keeps and
-  link it back, or put `~/.claude` under git. Do not create a repository or move a file unless asked.
-- **A link outside any git working tree whose target is tracked:** the content is already safe, so
+Two rules come before all the others:
+
+- **A file git ignores, or one named like a credential:** propose nothing. This covers any file
+  whose name or place suggests a credential, such as `.env`, a key or a token, whatever its state.
+  Do not propose adding it and do not propose removing it. Say that it exists and has no copy in
+  git, and leave it. Never run `git add -f`.
+- **A folder that holds such a file:** never propose removing the folder, even when the extension
+  is unused. Say why.
+
+Then, by scope and state:
+
+- **User scope, inside a git working tree** (Untracked file, or a Pointer untracked link that was
+  never added): propose `git add` for it, then the commit after confirmation.
+- **User scope, Target untracked:** the file to add is the target, in the repository that holds the
+  target. Propose that `git add`, then the commit after confirmation.
+- **User scope, Outside git:** there is nothing to add it to. Say so, and name the two usual fixes:
+  move the file into a repository the person already keeps and link it back, or put `~/.claude`
+  under git. Do not create a repository or move a file unless asked.
+- **User scope, a Pointer untracked link in a folder outside git:** the content is already safe, so
   do not propose moving it. Name what would rebuild the wiring: put the folder that holds the link
   under git, or keep the link in a tracked install script. If a tracked script already creates this
   link, name the script and say the wiring can be rebuilt from it.
-- **A project-scope item in a checked-in location:** leave it as an ordinary working-tree change.
-  The person reviews and commits it. Never commit it yourself.
+- **Project scope, any state:** leave it as an ordinary working-tree change. The person reviews and
+  commits it. Never commit it yourself.
 - **Removing an unused item whose content is at risk:** nothing else holds a copy, so removal cannot
-  be undone from git. Move the file to the system trash where one exists, not a permanent delete,
-  and say where it went. Removing an unused link whose target is tracked loses only the link.
-
-Never run `git add -f`. Never propose adding a file that git ignores, or one whose name or place
-suggests a credential, such as `.env`, a key or a token.
+  be undone from git. Move it to the system trash where one exists, not a permanent delete, and say
+  where it went. Removing an unused link whose target is tracked loses only the link.
 
 After applying, run steps 1 and 2 again for the items you changed and report their new state.
