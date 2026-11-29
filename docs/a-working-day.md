@@ -230,9 +230,9 @@ agent watches or reads it, checks its claims at their sources, compares it with
 what runs here, and logs one row: adopt, skip or open, and what changed.
 
 **In this repository.** [`bin/seen`](../bin/seen) keeps the list. `seen <link>`
-finds an earlier row however the link was written, `seen add` logs the verdict,
-and `seen hook` shows an agent the earlier row when a link comes back. The
-watching, reading and checking before the row are not in the script.
+finds an earlier row across a link's common spellings, `seen add` logs the
+verdict, and `seen hook` shows an agent the earlier rows when a link comes back.
+The watching, reading and checking before the row are not in the script.
 
 **The number.** The list has 142 rows. 71 record an outcome: 30 changed
 something here, 28 changed nothing and 13 are open. The other 71 record only

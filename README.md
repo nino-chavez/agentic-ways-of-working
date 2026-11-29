@@ -156,13 +156,13 @@ merge-scan --days 30 --samples 5
 stop-scan --since 2026-11-01 --samples 3
 ```
 
-[`bin/correction-log`](bin/correction-log) writes one row each time you tell an agent it used the wrong tool, workflow or repository: not this, use that, and where the rule lives. With no settings the rows stay in a file on your machine. Point it at a git repository of yours and it publishes each batch of new rows as one pull request that merges itself once its checks pass, without touching your checkout. Its header lists the four settings, what publishing needs, and what leaves the machine.
+[`bin/correction-log`](bin/correction-log) writes one row each time you tell an agent it used the wrong tool, workflow or repository: not this, use that, and where the rule lives. With no settings the rows stay in a file on your machine. Point it at a git repository of yours and it publishes each batch of new rows as one pull request that merges itself once its checks pass, with nothing checked out and your working files left as they are. Its header lists the four settings, what publishing needs, and what leaves the machine.
 
 ```bash
 correction-log --scope '*' --job "writing release notes" --not "a hand-written script" --use "the release skill" --why "it already reads the changelog" --source "chat"
 ```
 
-[`bin/seen`](bin/seen) keeps one row per outside talk, repository or post you handed an agent to judge: adopt, skip or open, and what changed. `seen <link>` finds an earlier row however the link was written. `seen hook`, wired as a `UserPromptSubmit` command, shows the agent the earlier row when a link comes back and reminds it to record a new one. It needs `correction-log` beside it, and it stores and publishes rows the same way. Its `own` setting lists the links that are your own work, so the hook stays quiet about them.
+[`bin/seen`](bin/seen) keeps one row per outside talk, repository or post you handed an agent to judge: adopt, skip or open, and what changed. `seen <link>` finds an earlier row across a link's common spellings: `youtu.be` and `youtube.com`, `www.`, share parameters, any page inside one GitHub repository. `seen hook`, wired as a `UserPromptSubmit` command, shows the agent the earlier rows when a link comes back and reminds it to record a new one. It needs `correction-log` beside it, and it stores and publishes rows the same way. Its `own` setting lists text that marks a link as your own work, so the hook gives no reminder for it.
 
 ```bash
 seen https://youtu.be/AbCdEfGhIjK

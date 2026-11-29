@@ -129,9 +129,9 @@ class CorrectionLogTests(unittest.TestCase):
         return self.run_script("--scope", scope, "--job", "j " + scope, "--not", "n", "--use", "u",
                                "--why", "w", "--source", "s")
 
-    def run_script(self, *args: str, **env: str) -> subprocess.CompletedProcess:
+    def run_script(self, *args: str, cwd: Path | None = None, **env: str) -> subprocess.CompletedProcess:
         return subprocess.run([sys.executable, str(SCRIPT), *args], env={**self.env, **env}, input="",
-                              capture_output=True, text=True, timeout=120)
+                              capture_output=True, text=True, timeout=120, cwd=cwd)
 
     def spooled(self) -> list[str]:
         return self.spool.read_text().splitlines() if self.spool.exists() else []
@@ -285,6 +285,57 @@ class CorrectionLogTests(unittest.TestCase):
         self.assertNotEqual(git("status", "--porcelain", cwd=self.checkout), "")
         self.assertEqual(self.spooled(), [])
 
+    def test_a_staged_row_with_the_working_file_put_back_is_adopted_not_lost(self) -> None:
+        path = self.checkout / RECORD
+        with open(path, "a") as fh:
+            fh.write(row(1) + "\n")
+        git("add", RECORD, cwd=self.checkout)
+        path.write_text(HEADER)  # the working file is back at the committed text; the index still has the row
+        self.run_script("--publish")
+        self.assertEqual(self.spooled(), [row(1)])
+        self.assertEqual(git("status", "--porcelain", cwd=self.checkout), "")
+        self.assertIn(row(1), self.remote_file(self.branch()))
+
+    def test_an_appended_comment_or_blank_line_leaves_the_file_alone(self) -> None:
+        path = self.checkout / RECORD
+        for extra in ("# a note to self\n" + row(1) + "\n", row(1) + "\n\n" + row(2) + "\n", "# only a note\n"):
+            path.write_text(HEADER + extra)
+            result = self.run_script("--publish")
+            self.assertIn("left in place", result.stdout, extra)
+            self.assertEqual(path.read_text(), HEADER + extra)
+            self.assertEqual(self.spooled(), [])
+        self.assertEqual(self.heads(), [])
+
+    def test_a_staged_edit_that_is_not_an_append_leaves_the_file_alone(self) -> None:
+        path = self.checkout / RECORD
+        path.write_text(HEADER.replace("seed job", "seed job, edited"))
+        git("add", RECORD, cwd=self.checkout)
+        path.write_text(HEADER + row(1) + "\n")  # the working file alone would pass as an append
+        result = self.run_script("--publish")
+        self.assertIn("left in place", result.stdout)
+        self.assertIn("seed job, edited", git("show", f":{RECORD}", cwd=self.checkout))
+        self.assertEqual(path.read_text(), HEADER + row(1) + "\n")
+        self.assertEqual(self.spooled(), [])
+
+    def test_a_row_only_local_commits_ever_held_stays_spooled_and_is_published(self) -> None:
+        path = self.checkout / RECORD
+        path.write_text(HEADER + row(1) + "\n")
+        git("commit", "-am", "a local commit adds the row", cwd=self.checkout)
+        path.write_text(HEADER)
+        git("commit", "-am", "a local commit removes it", cwd=self.checkout)
+        self.spool.parent.mkdir(parents=True)
+        self.spool.write_text(row(1) + "\n")
+        self.run_script("--publish")
+        self.assertEqual(self.spooled(), [row(1)])
+        self.assertIn(row(1), self.remote_file(self.branch()))
+
+    def test_a_local_tag_does_not_ride_along_when_follow_tags_is_set(self) -> None:
+        git("config", "push.followTags", "true", cwd=self.checkout)
+        git("tag", "-a", "local-only", "-m", "a tag that was never pushed", cwd=self.checkout)
+        self.log(1)
+        self.assertIn(row(1), self.remote_file(self.branch()))
+        self.assertEqual(git("ls-remote", "--tags", str(self.remote), cwd=self.root), "")
+
     # the merge step
     def test_clean_status_falls_back_to_merging_the_exact_head(self) -> None:
         self.log(1, GH_STUB_CLEAN="1")
@@ -392,6 +443,66 @@ class CorrectionLogTests(unittest.TestCase):
         branch = self.branch()
         self.assertEqual(self.remote_file(branch, "corrections.tsv"), HEADER + row(1) + "\n")
         self.assertEqual(self.remote_file(branch), HEADER)  # the other file is untouched
+
+    def test_a_record_the_default_branch_does_not_hold_yet_is_created_by_the_first_publish(self) -> None:
+        self.write_config(record="new/log.tsv")
+        result = self.log(1)
+        self.assertEqual(result.stderr, "")
+        branch = self.branch()
+        self.assertEqual(self.remote_file(branch, "new/log.tsv"), row(1) + "\n")
+        self.assertEqual(self.remote_file(branch), HEADER)  # the other record is untouched
+        git("fetch", "origin", cwd=self.checkout)
+        changed = git("diff", "--name-only", "origin/main", f"origin/{branch}", cwd=self.checkout)
+        self.assertEqual(changed.split(), ["new/log.tsv"])
+        self.merge_on_origin(branch)
+        git("pull", "--ff-only", cwd=self.checkout)
+        self.log(2)
+        self.assertEqual(self.remote_file(self.branch(), "new/log.tsv"), row(1) + "\n" + row(2) + "\n")
+        self.assertEqual(self.spooled(), [row(2)])
+
+    def test_a_record_file_never_committed_is_left_alone_and_does_not_stop_publishing(self) -> None:
+        self.write_config(record="new/log.tsv")
+        mine = self.checkout / "new/log.tsv"
+        mine.parent.mkdir()
+        mine.write_text(row(5) + "\n")
+        result = self.log(1)
+        self.assertIn("not committed; left in place", result.stdout)
+        self.assertEqual(result.stderr, "")
+        self.assertEqual(mine.read_text(), row(5) + "\n")
+        self.assertEqual(self.remote_file(self.branch(), "new/log.tsv"), row(1) + "\n")
+
+    def test_a_record_path_outside_the_checkout_is_refused(self) -> None:
+        for n, bad in enumerate((str(self.root / "elsewhere.tsv"), "../elsewhere.tsv", "~/elsewhere.tsv")):
+            self.write_config(record=bad)
+            result = self.log(n)
+            self.assertEqual(result.returncode, 0)
+            self.assertIn("use a path inside the checkout", result.stderr, bad)
+            self.assertIn(row(n), self.spooled())
+        self.assertEqual(self.heads(), [])
+        self.assertEqual(self.gh_calls(), [])
+
+    def test_a_relative_repo_setting_still_finds_a_relative_hooks_folder(self) -> None:
+        local = self.checkout / ".githooks"
+        local.mkdir()
+        (local / "pre-commit").write_text("#!/bin/sh\nexit 0\n")
+        (local / "pre-commit").chmod(0o755)
+        git("config", "core.hooksPath", ".githooks", cwd=self.checkout)
+        self.write_config(repo="record-repo")
+        fields = row(1).split("\t")
+        result = self.run_script("--date", fields[0], "--scope", fields[1], "--job", fields[2], "--not", fields[3],
+                                 "--use", fields[4], "--why", fields[5], "--source", fields[6], cwd=self.root)
+        self.assertEqual(result.stderr, "")
+        self.assertIn(row(1), self.remote_file(self.branch()))
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads any file")
+    def test_a_settings_file_that_cannot_be_read_stops_publishing_and_says_so(self) -> None:
+        self.config.chmod(0)  # the temp folder's cleanup can still remove it
+        result = self.log(1)
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("cannot read the settings file", result.stderr)
+        self.assertEqual(self.spooled(), [row(1)])
+        self.assertEqual(self.gh_calls(), [])
+        self.assertIn("cannot read the settings file", self.run_script("--publish").stderr)
 
     # --scope
     def test_scope_is_tidied_and_an_absolute_path_is_made_relative_to_the_workspace(self) -> None:

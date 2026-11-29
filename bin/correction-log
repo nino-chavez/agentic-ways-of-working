@@ -19,43 +19,55 @@ Where the row goes:
   1. A spool on this machine, ~/.local/state/correction-log/pending.tsv, written under
      a lock so two sessions logging at once cannot drop each other's row. With no record
      repository set, that file is the record and nothing leaves the machine.
-  2. With one set, every spooled row not yet on the remote's default branch is published
-     as ONE commit on the branch corrections/<user>-<host>. The commit is built with git
-     plumbing from the remote's default branch: no checkout, no worktree, and your
-     checkout is never touched. It goes up in a pull request that GitHub merges itself
-     once its checks pass. The pre-commit hook runs over the new rows first, and no hook
-     means no push. Re-runs update the same branch and pull request, rebuilt on the
-     current default branch, so a conflict with another machine's rows heals on the
-     next run.
-  3. A row leaves the spool once your checkout has it (after a pull). A row the default
-     branch has ever carried is never published again, so a row restated or removed
-     there stays that way.
+  2. With one set, every spooled row the remote's default branch has never carried is
+     published as ONE commit on the branch corrections/<user>-<host>. The commit is built
+     with git plumbing from the remote's default branch: nothing is checked out, and your
+     working files, index and branches are not touched. It does run `git fetch --prune
+     origin`, which updates your remote-tracking refs. The commit goes up in a pull
+     request, and the tool asks GitHub to merge it once its required checks pass. The
+     pre-commit hook runs over the new rows first, and no hook means no push. Re-runs
+     update the same branch and pull request, rebuilt on the current default branch, so
+     a conflict with another machine's rows heals on the next run.
+  3. A row leaves the spool once the default branch has carried it and your checkout's
+     history has it too (after a pull). A row the default branch has ever carried is
+     never published again, so a row restated or removed there stays that way.
 A publish failure (offline, checks still running) costs nothing: the row stays spooled
 and the next run retries.
 
   correction-log --publish   Retry publishing and prune the spool. Run it after a pull.
-                             It also moves rows appended by hand to the tracked record,
-                             and left uncommitted, into the spool, then restores the file.
-                             Any other edit to that file is left alone.
-To withdraw a row before it merges, delete its line from the spool and close the
-pull request.
+
+Every publish attempt, that command and the one after each new row, first looks at the
+tracked record in your checkout. If whole rows were appended to it by hand and left
+uncommitted, staged or not, it moves them into the spool and restores the file to its
+committed state. A file with any other edit (a comment or blank line among the new
+lines, a changed earlier line) is left alone, and so is a record file that was never
+committed. To withdraw a row before it merges, delete its line from the spool and close
+the pull request.
 
 Settings are `key = value` lines in ~/.config/correction-log/config, or in the file
 $CORRECTION_LOG_CONFIG names. All are optional:
   repo = ~/notes             The git checkout that holds the record. $CORRECTION_LOG_REPO
                              overrides it. Unset: rows stay on this machine.
   record = corrections.tsv   The record's path inside that checkout. This is the default.
+                             If the default branch has no such file, the first publish
+                             creates it.
   workspace = ~/code         The folder your repositories live under, for --scope.
   merge = merge              How the pull request merges: merge, squash or rebase.
+A settings file that exists and cannot be read stops publishing and says so; the row is
+still spooled.
 
 Publishing needs a GitHub remote named origin, the GitHub CLI signed in, auto-merge
 allowed on the repository, and an executable pre-commit hook in that checkout's hooks
 folder. The tool cannot tell what the hook does, so make it one that scans for secrets
-(git-hooks/pre-commit-secret-scan in this repository is one). If GitHub reports the pull
-request as ready to merge with no passed check on it, it is left open for you to merge.
-What leaves the machine: the rows; your login name and host name, in the branch name,
-the commit message and the pull request title; and the author name and email git is
-set to use, on the commit.
+(git-hooks/pre-commit-secret-scan in this repository is one). The hook sees the new rows
+at the record's own path, so a hook that skips that path skips the rows.
+The merge: the tool asks GitHub to auto-merge, and GitHub decides when the repository's
+required checks have passed. If GitHub answers that the pull request can already be
+merged, the tool merges it only when at least one check succeeded and none failed or is
+still running; otherwise the pull request stays open for you to merge.
+What leaves the machine: the rows; the record's path; your login name and host name, in
+the branch name, the commit message and the pull request title; and the author and
+committer name and email git is set to use.
 """
 import argparse, contextlib, datetime, fcntl, getpass, os, pathlib, re, socket, subprocess, sys, tempfile, time
 
@@ -74,6 +86,7 @@ LABEL = "corrections"    # branch prefix, and the first word of the commit and P
 TOOL = "correction-log"  # the command named in messages
 MERGE = "merge"
 WORKSPACE = None         # the folder --scope paths are relative to
+SETTINGS_ERROR = ""      # set when a settings file exists and cannot be read
 
 
 def config_file(env_name: str, tool: str) -> pathlib.Path:
@@ -82,9 +95,18 @@ def config_file(env_name: str, tool: str) -> pathlib.Path:
 
 def read_settings(path: pathlib.Path) -> dict[str, list[str]]:
     """`key = value` lines. A key may repeat. Blank lines, lines starting with # and lines
-    with no = are skipped. A missing file is no settings."""
+    with no = are skipped. A missing file is no settings. A file that is there and cannot be
+    read is not: it sets SETTINGS_ERROR, so nothing is published on defaults by mistake."""
+    global SETTINGS_ERROR
     out: dict[str, list[str]] = {}
-    for line in read(path).splitlines():
+    try:
+        text = pathlib.Path(path).read_text(errors="ignore")
+    except (FileNotFoundError, NotADirectoryError):
+        return out
+    except OSError as e:
+        SETTINGS_ERROR = f"cannot read the settings file {path}: {e.strerror}"
+        return out
+    for line in text.splitlines():
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
@@ -104,7 +126,7 @@ def configure(*, repo, record_path: str, state_dir, label: str, tool: str, merge
     file as a module and calls this once, so the publish path (plumbing commit, secret
     scan, lease push, self-merging PR) has one owner, not two copies."""
     global REPO, RECORD_PATH, RECORD, STATE, SPOOL, LABEL, TOOL, MERGE
-    REPO = pathlib.Path(repo).expanduser() if repo else None
+    REPO = pathlib.Path(repo).expanduser().absolute() if repo else None  # absolute: commands run from inside it
     RECORD_PATH = record_path
     RECORD = REPO / record_path if REPO else None
     STATE, SPOOL = pathlib.Path(state_dir), pathlib.Path(state_dir) / "pending.tsv"
@@ -213,32 +235,53 @@ def ever_added(ref: str) -> set[str]:
     return added | set(rows_in(git("show", f"{ref}:{RECORD_PATH}", check=False)))
 
 
+def appended_rows(base: str, text: str):
+    """The rows `text` adds after `base`, or None when `text` is anything but `base` followed
+    by whole rows. A comment, a blank line or a changed earlier line makes it None: restoring
+    the file would throw that away."""
+    if not text.startswith(base):
+        return None
+    rest = text[len(base):]
+    if base and not base.endswith("\n") and rest:
+        if not rest.startswith("\n"):
+            return None
+        rest = rest[1:]
+    lines = rest.splitlines()
+    return lines if lines == rows_in(rest) else None
+
+
 def adopt() -> int:
     """Move rows appended by hand to the tracked file, and left uncommitted, into the spool
-    and restore the file, so they stop dirtying the checkout. Pure appends only: any other
-    edit to the file is a person's work and is left in place."""
+    and restore the file, so they stop dirtying the checkout. Whole appended rows only, in
+    the working file and in the staged copy alike: any other edit is a person's work and is
+    left in place."""
     if not git("status", "--porcelain=v1", "--", RECORD_PATH).strip():
         return 0
-    head = git("show", f"HEAD:{RECORD_PATH}").splitlines()
+    if not git("ls-tree", "HEAD", "--", RECORD_PATH).strip():  # nothing committed to restore to
+        print(f"{RECORD_PATH} is in the checkout but not committed; left in place")
+        return 0
+    head_text = git("show", f"HEAD:{RECORD_PATH}")
     work_text = read(RECORD)
-    work = work_text.splitlines()
-    if work[:len(head)] != head:
+    staged_text = git("show", f":{RECORD_PATH}", check=False)  # empty when the path is staged for deletion
+    in_work, in_index = appended_rows(head_text, work_text), appended_rows(head_text, staged_text)
+    if in_work is None or in_index is None or not (in_work or in_index):
         print(f"{RECORD_PATH} has edits that are not appended rows; left in place")
         return 0
-    extra = rows_in("\n".join(work[len(head):]))
-    spool(extra, tracked=set(rows_in("\n".join(head))))  # durable before the file is restored
-    if read(RECORD) != work_text:
+    extra = list(dict.fromkeys(in_work + in_index))
+    spool(extra, tracked=set(rows_in(head_text)))  # durable before the file is restored
+    if read(RECORD) != work_text or git("show", f":{RECORD_PATH}", check=False) != staged_text:
         raise PublishError(f"{RECORD_PATH} changed while adopting; run again")
     git("checkout", "HEAD", "--", RECORD_PATH)  # from HEAD: a staged copy would keep the rows
-    if extra:
-        print(f"moved {len(extra)} row(s) from the tracked file into the spool")
+    print(f"moved {len(extra)} row(s) from the tracked file into the spool")
     return len(extra)
 
 
-def prune() -> int:
-    """Drop spooled rows this checkout's HEAD has, now or ever. Not the working file: a row
-    sitting there uncommitted is exactly the row that has not been published."""
-    have = ever_added("HEAD")
+def prune(on_origin: set[str]) -> int:
+    """Drop spooled rows this checkout's HEAD has, now or ever, that the default branch has
+    carried too. Not the working file: a row sitting there uncommitted is exactly the row
+    that has not been published. And not a row only local commits ever held: nothing shows
+    that one reached the remote."""
+    have = ever_added("HEAD") & on_origin
     with locked("spool.lock"):
         rows = rows_in(read(SPOOL))
         keep = [r for r in rows if r not in have]
@@ -265,7 +308,7 @@ def secret_scan(blob: str) -> None:
     with tempfile.TemporaryDirectory() as tmp:
         env = {"GIT_INDEX_FILE": os.path.join(tmp, "index")}
         git("read-tree", "HEAD", env=env)  # diff --cached is against HEAD: only the record differs
-        git("update-index", "--cacheinfo", f"100644,{blob},{RECORD_PATH}", env=env)
+        git("update-index", "--add", "--cacheinfo", f"100644,{blob},{RECORD_PATH}", env=env)  # --add: the record may be new
         r = run([str(hook)], env=env, check=False)
     if r.returncode:
         raise PublishError(f"the secret scan flagged a spooled row; edit the spool, then run {TOOL} --publish")
@@ -276,6 +319,9 @@ def publish() -> None:
         raise PublishError(f"{REPO} is not a git checkout")
     if MERGE not in MERGES:
         raise PublishError(f"merge = {MERGE} in the settings; use merge, squash or rebase")
+    record = pathlib.PurePosixPath(RECORD_PATH)
+    if record.is_absolute() or ".." in record.parts or RECORD_PATH.startswith("~"):
+        raise PublishError(f"record = {RECORD_PATH} in the settings; use a path inside the checkout")
     adopt()
     with locked("publish.lock", wait=120):
         if not rows_in(read(SPOOL)):
@@ -284,8 +330,8 @@ def publish() -> None:
         base_ref = git("symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD", check=False).strip() or "origin/main"
         base_branch = base_ref.removeprefix("origin/")
         base = git("rev-parse", base_ref).strip()
-        pruned = prune()
         on_origin = ever_added(base)
+        pruned = prune(on_origin)
         todo = [r for r in rows_in(read(SPOOL)) if r not in on_origin]
         waiting = len(rows_in(read(SPOOL))) - len(todo)
         if not todo:
@@ -295,14 +341,18 @@ def publish() -> None:
                 print(f"spool empty: {pruned} row(s) now in this checkout")
             return
 
-        base_text = git("show", f"{base}:{RECORD_PATH}")
+        # A record the default branch does not hold yet is created by this commit. Ask ls-tree
+        # whether it is there: reading a failed `show` as "empty" would publish the new rows as
+        # the whole file.
+        entry = git("ls-tree", base, "--", RECORD_PATH).strip()
+        base_text = git("show", f"{base}:{RECORD_PATH}") if entry else ""
         new_text = base_text + ("\n" if base_text and not base_text.endswith("\n") else "") + "".join(r + "\n" for r in todo)
-        mode = git("ls-tree", base, "--", RECORD_PATH).split(" ", 1)[0] or "100644"
+        mode = entry.split(" ", 1)[0] or "100644"
         blob = git("hash-object", "-w", "--stdin", stdin=new_text).strip()
         with tempfile.TemporaryDirectory() as tmp:
             env = {"GIT_INDEX_FILE": os.path.join(tmp, "index")}
             git("read-tree", base, env=env)
-            git("update-index", "--cacheinfo", f"{mode},{blob},{RECORD_PATH}", env=env)
+            git("update-index", "--add", "--cacheinfo", f"{mode},{blob},{RECORD_PATH}", env=env)
             tree = git("write-tree", env=env).strip()
         if git("diff-tree", "-r", "--name-only", base, tree).split() != [RECORD_PATH]:
             raise PublishError("built commit touches more than the record; nothing pushed")
@@ -317,8 +367,9 @@ def publish() -> None:
             stdin=f"{LABEL}: publish {len(todo)} row(s) logged on {branch.split('/', 1)[1]}\n\n"
                   f"Built by {TOOL} --publish from its machine-local spool.\n").strip()
         if not same:  # an empty lease means the branch must not exist yet
-            git("push", "--quiet", f"--force-with-lease=refs/heads/{branch}:{remote}", "origin",
-                f"{commit}:refs/heads/{branch}")
+            # --no-follow-tags: with push.followTags set, a local tag on the base would go up too.
+            git("push", "--quiet", "--no-follow-tags", f"--force-with-lease=refs/heads/{branch}:{remote}",
+                "origin", f"{commit}:refs/heads/{branch}")
 
         pr = run([GH, "pr", "list", "--head", branch, "--state", "open", "--json", "number", "--jq", ".[0].number"]).stdout.strip()
         if not pr:
@@ -347,6 +398,9 @@ def publish() -> None:
 def try_publish(asked: bool = False) -> int:
     """Publish if a record repository is set. `asked` is the explicit publish command: only
     that says so when none is set, because with none the spool is the record."""
+    if SETTINGS_ERROR:
+        print(f"not published yet, rows stay spooled in {SPOOL}: {SETTINGS_ERROR}", file=sys.stderr)
+        return 0
     if REPO is None:
         if asked:
             print(f"{TOOL}: no record repository is set, so rows stay on this machine in {SPOOL}")

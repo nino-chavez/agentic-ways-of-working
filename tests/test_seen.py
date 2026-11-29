@@ -206,6 +206,25 @@ class SeenTests(unittest.TestCase):
         for prompt in mine:
             self.assertIn("Not in the sources-seen log", self.hook(prompt), prompt)
 
+    def test_an_own_link_that_has_an_earlier_row_still_shows_the_row(self) -> None:
+        self.assertEqual(self.add(env=NO_GH, url="https://github.com/example-owner/notes").returncode, 0)
+        context = self.hook("orient to https://github.com/Example-Owner/notes/pull/12")
+        self.assertIn("Looked at before", context)
+        self.assertNotIn("Not in the sources-seen log", context)
+
+    def test_hook_reads_six_links_and_shows_the_last_three_rows_for_one(self) -> None:
+        for day in ("01", "02", "03", "04"):
+            self.assertEqual(self.add(env=NO_GH, date=f"2026-12-{day}", changed=f"look {day}").returncode, 0)
+        context = self.hook("review https://github.com/acme/widget again")
+        self.assertNotIn("look 01", context)
+        for day in ("02", "03", "04"):
+            self.assertIn(f"look {day}", context)
+        many = " ".join(f"https://example.org/essay-{n}" for n in range(1, 9))
+        context = self.hook("worth reading? " + many)
+        self.assertEqual(context.count("Not in the sources-seen log"), 6)
+        self.assertIn("essay-6", context)
+        self.assertNotIn("essay-7", context)
+
     def test_hook_reads_the_spool_and_respects_the_off_switch(self) -> None:
         self.assertEqual(self.add(env=NO_GH).returncode, 0)
         self.assertIn("2026-11-30 open", self.hook("review https://github.com/acme/widget again"))
@@ -229,6 +248,18 @@ class SeenTests(unittest.TestCase):
         self.assertIn("2026-11-30 open", self.hook("review https://github.com/acme/widget again"))
         self.assertIn("no record repository is set", self.run_seen("publish").stdout)
         self.assertEqual(self.branches(), ["main"])
+        self.assertEqual(self.fx.gh_calls(), [])
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads any file")
+    def test_settings_that_cannot_be_read_are_reported_by_a_lookup_and_never_by_the_hook(self) -> None:
+        self.config.chmod(0)  # the temp folder's cleanup can still remove it
+        miss = self.run_seen("https://youtu.be/AbCdEfGhIjK")
+        self.assertEqual(miss.returncode, 1)
+        self.assertIn("cannot read the settings file", miss.stderr)
+        self.assertIn("Not in the sources-seen log", self.hook("orient to https://youtu.be/AbCdEfGhIjK"))
+        done = self.add()
+        self.assertIn("cannot read the settings file", done.stderr)
+        self.assertEqual(len(self.spooled()), 1)
         self.assertEqual(self.fx.gh_calls(), [])
 
     def test_the_repo_variable_overrides_the_settings_file(self) -> None:

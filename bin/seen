@@ -5,16 +5,22 @@ One row per outside source handed to an agent to learn from or to judge: a video
 repository, a post, an article. Without a list, the work of judging a source is done
 and nothing ties the result back to the link, so the same talk gets judged twice.
 
-  seen <link-or-words>...   Look up. A link matches the same video, repo or page however
-                            it was written (youtu.be, www., share parameters). Other
-                            words search every column, and all of them must match.
-                            Exit 0 if found, 1 if not.
-                            --tsv prints matching rows as stored.
+  seen <link-or-words>...   Look up. Exit 0 if found, 1 if not. Words that are not
+                            links search every column, and all of them must match.
+                            --tsv prints matching rows as tab-separated lines of
+                            seven cells.
   seen add --url U --title "what it is" --verdict adopt|skip|open \\
        --changed "what changed here, with PR refs; or: nothing, and why" \\
        --detail "where the reasoning lives: a note's name, a doc path or a session id"
   seen publish              Retry publishing and prune the spool. Run it after a pull.
   seen hook                 Prompt hook for Claude Code and Codex (JSON on stdin).
+
+How a link is matched (source_key below). A YouTube video matches by its id, on
+youtube.com or youtu.be. A GitHub link matches by owner and repository, so any page
+inside a repository matches that repository. An X post matches by its id and a Hacker
+News item by its id. Any other link matches by host and path, after dropping the
+scheme, a www./m./mobile. prefix, a trailing slash and the usual share parameters
+(utm_*, fbclid, si and a few more). Other query parameters still count.
 
 Verdicts answer one question, what we did about it:
   adopt    at least one change landed here because of this source
@@ -23,8 +29,9 @@ Verdicts answer one question, what we did about it:
   unknown  rows you backfill by hand only: the record shows a look, not what was decided
 
 A second look at the same source is a new row. The log is append-only. Each row has
-seven tab-separated cells: date, url, title, verdict, changed, detail, by. `by` is
-filled in as <tool>/<login name>@<host name>.
+seven tab-separated cells: date, url, title, verdict, changed, detail, by. `by` defaults
+to <tool>/<login name>@<host name>, and --by sets it. Rows are published as written, so
+that cell leaves the machine with them.
 
 Where rows go. `seen` needs `correction-log` beside it and borrows its machinery
 without copying it: a spool on this machine (~/.local/state/seen/pending.tsv) and, with
@@ -40,16 +47,19 @@ names. All are optional:
   repo = ~/notes             The git checkout that holds the record. $SEEN_REPO overrides it.
   record = sources-seen.tsv  The record's path inside that checkout. This is the default.
   merge = merge              How the pull request merges: merge, squash or rebase.
-  own = github.com/your-name/   A link containing this text is your own work, not a source
-                             to judge, and the hook stays quiet about it. Repeat the line
-                             for each one. Local addresses, deploy previews and a few
-                             consoles are built in (OWN below).
+  own = github.com/your-name/   A link with this text anywhere in it is your own work, not
+                             a source to judge: the hook gives no reminder for it.
+                             Repeat the line for each one. Local addresses, deploy
+                             previews and a few consoles are built in (OWN below).
 
-The hook never blocks and never asks. It adds context only: the earlier rows when a link
-in the prompt has any, or a one-line reminder to record the result when the prompt hands
-over a new outside link to judge. "Judge" is a word list (INTENT below) or a prompt that
-is little more than the link; edit the list to fit how you ask. Wire it as a
-UserPromptSubmit command, `seen hook`. Off switch: ~/.local/state/seen/hook.off.
+The hook adds context and nothing else. For each link in the prompt that has earlier
+rows, it shows the last three, own links included. For a new outside link it adds a
+one-line reminder to record the result, when the prompt hands the link over to judge.
+"Judge" is a word list (INTENT below) or a prompt that is little more than the link;
+edit the list to fit how you ask. It reads the first six distinct links of a prompt of
+at most 20,000 characters. Any failure inside it is swallowed and it exits 0.
+Wire it as a UserPromptSubmit command, `seen hook`. Off switch:
+~/.local/state/seen/hook.off.
 One caution: Claude Code blocks a prompt when a prompt hook exits with code 2, and
 `python3 <path>` exits 2 when the file at <path> is missing. A broken link to this
 script therefore stops every prompt until the link is fixed.
@@ -196,6 +206,8 @@ def show(row: dict) -> str:
 
 def lookup(args: list[str], as_tsv: bool = False) -> int:
     rows = all_rows()
+    if core().SETTINGS_ERROR:  # the tracked record was not read: say so beside any "not in the log"
+        print(f"seen: {core().SETTINGS_ERROR}; only rows on this machine were searched", file=sys.stderr)
     keys = {source_key(a) for a in args if looks_like_link(a)} - {None}
     words = [a.lower() for a in args if not looks_like_link(a)]
     hits = []
@@ -285,7 +297,7 @@ def hook() -> int:
                      '--detail "<note name, doc path or session id>". '
                      "A second look is a new row. Do not stop to ask first; if the link is not something being judged, ignore this.")
         print(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit",
-                                                 "additionalContext": "\n".join(lines)}}))
+                                                 "additionalContext": "\n".join(lines)}}), flush=True)
     except Exception:
         pass
     return 0
