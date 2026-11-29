@@ -146,7 +146,8 @@ folder links in a `~/.claude` that is not under git are one row.
 A tracked script that creates a link does not make the link tracked. Keep the state Pointer
 untracked, count it under wiring only, and name the script in its row as what rebuilds it.
 
-If nothing is unbacked and no link is broken, say so in one line and stop.
+If nothing is unbacked and no link is broken, say so in one line, add the line that names any
+files left out of git (rule 8), and stop.
 
 ## What to propose
 
@@ -179,5 +180,9 @@ Then, by scope and state:
   link, name the script and say the wiring can be rebuilt from it.
 - **Project scope, any state:** leave it as an ordinary working-tree change. The person reviews and
   commits it. Never commit it yourself.
+
+A file name is the only sign of a credential this command reads, and a plainly named file can
+still hold one. So before any commit, show the person `git diff --cached --stat` and the staged
+content of each added file, and commit only after they confirm what they see.
 
 After applying, run steps 1 and 2 again for the items you changed and report their new state.
