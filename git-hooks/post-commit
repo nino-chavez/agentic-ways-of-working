@@ -14,6 +14,11 @@
 # Per-repo: set `enabled = false` in .claude-review.conf to disable entirely.
 
 set -uo pipefail
+# No filename expansion: the `paths` and `skip_paths` globs are split with an
+# unquoted `for p in $VAR` and must reach git as patterns. With globbing on,
+# bash expanded them against the files on disk first, so a commit that deleted
+# a watched file matched nothing and was never reviewed (found 2026-11-30).
+set -f
 
 # Never let the review subprocess re-enter this hook.
 [ -n "${CLAUDE_REVIEW_HOOK:-}" ] && exit 0
