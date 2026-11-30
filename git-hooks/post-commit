@@ -12,6 +12,8 @@
 #   REVIEW=0 git commit ...   force-skip the review
 #   REVIEW=1 git commit ...   force the review regardless of thresholds
 # Per-repo: set `enabled = false` in .claude-review.conf to disable entirely.
+# A commit that edits the committed config is always reviewed, unless the
+# config it replaces had already disabled reviews.
 
 set -uo pipefail
 # No filename expansion: the `paths` and `skip_paths` globs are split with an
@@ -55,14 +57,27 @@ done
 # Skip merge commits (2+ parents) — the diff is the whole merged branch.
 git rev-parse -q --verify HEAD^2 >/dev/null 2>&1 && exit 0
 
-# Defaults (overridable per-repo via .claude-review.conf).
-MIN_CHANGED_LINES=80
-TRIGGER_PATHS=""
-SKIP_PATHS="**/*.md **/*.lock **/*.snap **/*.svg package-lock.json pnpm-lock.yaml yarn.lock"
-ENABLED=1
+FORCE=""
+case "${REVIEW:-}" in
+  0|no|off|false) exit 0 ;;
+  1|yes|on|true)  FORCE=1 ;;
+esac
 
-CONF="$REPO/.claude-review.conf"
-if [ -f "$CONF" ]; then
+# Diff base: previous commit, or the git empty tree for the root commit.
+if git rev-parse -q --verify HEAD~1 >/dev/null 2>&1; then
+  BASE="$(git rev-parse HEAD~1)"
+else
+  BASE="4b825dc642cb6eb9a060e54bf8d69288fbee4904"  # git empty tree
+fi
+
+# load_conf <file>: reset to the defaults, then apply a .claude-review.conf.
+load_conf() {
+  MIN_CHANGED_LINES=80
+  TRIGGER_PATHS=""
+  SKIP_PATHS="**/*.md **/*.lock **/*.snap **/*.svg package-lock.json pnpm-lock.yaml yarn.lock"
+  ENABLED=1
+  [ -f "$1" ] || return 0
+  local key val
   while IFS='=' read -r key val; do
     key="${key%%#*}"; key="$(printf '%s' "$key" | tr -d '[:space:]')"
     [ -z "$key" ] && continue
@@ -73,44 +88,49 @@ if [ -f "$CONF" ]; then
       skip_paths)        SKIP_PATHS="$(printf '%s' "$val" | tr ',' ' ')" ;;
       enabled)           case "$val" in 0|no|off|false|FALSE) ENABLED=0 ;; *) ENABLED=1 ;; esac ;;
     esac
-  done < "$CONF"
-fi
+  done < "$1"
+}
 
-FORCE=""
-case "${REVIEW:-}" in
-  0|no|off|false) exit 0 ;;
-  1|yes|on|true)  FORCE=1 ;;
-esac
-
-[ "$ENABLED" = "1" ] || [ -n "$FORCE" ] || exit 0
-
-# Diff base: previous commit, or the git empty tree for the root commit.
-if git rev-parse -q --verify HEAD~1 >/dev/null 2>&1; then
-  BASE="$(git rev-parse HEAD~1)"
-else
-  BASE="4b825dc642cb6eb9a060e54bf8d69288fbee4904"  # git empty tree
-fi
-
-triggered="$FORCE"
-
-# Path-based trigger: any changed file matching a watched glob.
-if [ -z "$triggered" ] && [ -n "$TRIGGER_PATHS" ]; then
-  specs=()
-  for p in $TRIGGER_PATHS; do specs+=(":(glob)$p"); done
-  if [ -n "$(git diff --name-only "$BASE" HEAD -- "${specs[@]}" 2>/dev/null)" ]; then
-    triggered=1
+# conf_triggers: 0 when the loaded config asks for a review of BASE..HEAD.
+conf_triggers() {
+  [ "$ENABLED" = "1" ] || return 1
+  local p specs excl total
+  # Path-based trigger: any changed file matching a watched glob.
+  if [ -n "$TRIGGER_PATHS" ]; then
+    specs=()
+    for p in $TRIGGER_PATHS; do specs+=(":(glob)$p"); done
+    if [ -n "$(git diff --name-only "$BASE" HEAD -- "${specs[@]}" 2>/dev/null)" ]; then
+      return 0
+    fi
   fi
-fi
-
-# Size-based trigger: net added+removed lines, excluding skip globs.
-if [ -z "$triggered" ]; then
+  # Size-based trigger: net added+removed lines, excluding skip globs.
   excl=(".")
   for p in $SKIP_PATHS; do excl+=(":(exclude,glob)$p"); done
   total="$(git diff --numstat "$BASE" HEAD -- "${excl[@]}" 2>/dev/null \
             | awk '{a+=$1; d+=$2} END{print a+d+0}')"
-  if [ "${total:-0}" -ge "$MIN_CHANGED_LINES" ] 2>/dev/null; then
-    triggered=1
-  fi
+  [ "${total:-0}" -ge "$MIN_CHANGED_LINES" ] 2>/dev/null
+}
+
+triggered="$FORCE"
+
+# The working-tree config decides first (it may be untracked and local).
+if [ -z "$triggered" ]; then
+  load_conf "$REPO/.claude-review.conf"
+  conf_triggers && triggered=1
+fi
+
+# A commit that changes the committed config is reviewed whenever the config
+# it replaces (or the defaults, if there was none) had reviews enabled.
+# Otherwise the commit under review chose its own rules: setting
+# `enabled = false`, or narrowing `paths`, skipped its own review
+# (found 2026-11-30).
+if [ -z "$triggered" ] \
+   && ! git diff --quiet "$BASE" HEAD -- .claude-review.conf 2>/dev/null; then
+  OLD_CONF="$(mktemp)"
+  git show "$BASE:.claude-review.conf" > "$OLD_CONF" 2>/dev/null || : > "$OLD_CONF"
+  load_conf "$OLD_CONF"
+  rm -f "$OLD_CONF"
+  [ "$ENABLED" = "1" ] && triggered=1
 fi
 
 [ -n "$triggered" ] || exit 0

@@ -46,6 +46,10 @@ On each commit, `post-commit`:
 3. Triggers a review if **either** holds:
    - a changed file matches a `paths` glob, **or**
    - net changed lines (minus `skip_paths`) ≥ `min_changed_lines` (default 80).
+
+   A commit that adds or edits the committed `.claude-review.conf` is always
+   reviewed, unless the config it replaces had already disabled reviews. So
+   the commit that sets `enabled = false` or narrows `paths` is reviewed too.
 4. Launches the review detached. The commit returns instantly; the review lands
    in `<git-dir>/last-review.md` (~15–90s later) with a desktop notification.
 

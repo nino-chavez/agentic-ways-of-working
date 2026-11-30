@@ -69,4 +69,28 @@ r="$(new_repo unwatched)"
 echo more >> "$r/src/c.txt"; g git -C "$r" add -A
 if commit_reviews "$r" "small unwatched"; then fail "a small unwatched edit is not reviewed"; else pass "a small unwatched edit is not reviewed"; fi
 
+r="$(new_repo disable)"
+printf 'paths = rules/*.md, rules/**\nenabled = false\n' > "$r/.claude-review.conf"
+echo more >> "$r/rules/a.md"; g git -C "$r" add -A
+if commit_reviews "$r" "disable reviews"; then pass "the commit that disables reviews is reviewed"; else fail "the commit that disables reviews is reviewed"; fi
+
+r="$(new_repo narrow)"
+printf 'paths = src/**\n' > "$r/.claude-review.conf"
+g git -C "$r" rm -q rules/a.md; g git -C "$r" add -A
+if commit_reviews "$r" "narrow paths"; then pass "the commit that narrows paths is reviewed"; else fail "the commit that narrows paths is reviewed"; fi
+
+r="$(new_repo disable-only)"
+printf 'paths = rules/*.md, rules/**\nenabled = false\n' > "$r/.claude-review.conf"; g git -C "$r" add -A
+if commit_reviews "$r" "only disable"; then pass "a config-only commit that disables reviews is reviewed"; else fail "a config-only commit that disables reviews is reviewed"; fi
+
+r="$(new_repo narrow-only)"
+printf 'paths = src/**\n' > "$r/.claude-review.conf"; g git -C "$r" add -A
+if commit_reviews "$r" "only narrow"; then pass "a config-only commit that narrows paths is reviewed"; else fail "a config-only commit that narrows paths is reviewed"; fi
+
+r="$(new_repo stays-off)"
+printf 'enabled = false\n' > "$r/.claude-review.conf"; g git -C "$r" add -A
+g git -C "$r" -c core.hooksPath=/dev/null commit -q -m "disable"
+echo more >> "$r/rules/a.md"; g git -C "$r" add -A
+if commit_reviews "$r" "after disable"; then fail "a repo already disabled stays unreviewed"; else pass "a repo already disabled stays unreviewed"; fi
+
 [ "$fails" -eq 0 ] && echo "all passed" || { echo "$fails failed"; exit 1; }
