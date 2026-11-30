@@ -12,8 +12,8 @@
 #   REVIEW=0 git commit ...   force-skip the review
 #   REVIEW=1 git commit ...   force the review regardless of thresholds
 # Per-repo: set `enabled = false` in .claude-review.conf to disable entirely.
-# A commit that edits the committed config is judged by both the old and the
-# new one, so the commit that disables or narrows reviews is still reviewed.
+# A commit that edits the committed config is always reviewed, unless the
+# config it replaces had already disabled reviews.
 
 set -uo pipefail
 # No filename expansion: the `paths` and `skip_paths` globs are split with an
@@ -119,17 +119,18 @@ if [ -z "$triggered" ]; then
   conf_triggers && triggered=1
 fi
 
-# A commit that changes the committed config is also judged by the config it
-# replaces. Otherwise a commit setting `enabled = false`, or narrowing `paths`,
-# chose its own rules and skipped its own review (found 2026-11-30).
+# A commit that changes the committed config is reviewed whenever the config
+# it replaces (or the defaults, if there was none) had reviews enabled.
+# Otherwise the commit under review chose its own rules: setting
+# `enabled = false`, or narrowing `paths`, skipped its own review
+# (found 2026-11-30).
 if [ -z "$triggered" ] \
-   && ! git diff --quiet "$BASE" HEAD -- .claude-review.conf 2>/dev/null \
-   && git cat-file -e "$BASE:.claude-review.conf" 2>/dev/null; then
+   && ! git diff --quiet "$BASE" HEAD -- .claude-review.conf 2>/dev/null; then
   OLD_CONF="$(mktemp)"
-  git show "$BASE:.claude-review.conf" > "$OLD_CONF" 2>/dev/null
+  git show "$BASE:.claude-review.conf" > "$OLD_CONF" 2>/dev/null || : > "$OLD_CONF"
   load_conf "$OLD_CONF"
   rm -f "$OLD_CONF"
-  conf_triggers && triggered=1
+  [ "$ENABLED" = "1" ] && triggered=1
 fi
 
 [ -n "$triggered" ] || exit 0

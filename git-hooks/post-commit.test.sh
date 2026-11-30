@@ -79,6 +79,14 @@ printf 'paths = src/**\n' > "$r/.claude-review.conf"
 g git -C "$r" rm -q rules/a.md; g git -C "$r" add -A
 if commit_reviews "$r" "narrow paths"; then pass "the commit that narrows paths is reviewed"; else fail "the commit that narrows paths is reviewed"; fi
 
+r="$(new_repo disable-only)"
+printf 'paths = rules/*.md, rules/**\nenabled = false\n' > "$r/.claude-review.conf"; g git -C "$r" add -A
+if commit_reviews "$r" "only disable"; then pass "a config-only commit that disables reviews is reviewed"; else fail "a config-only commit that disables reviews is reviewed"; fi
+
+r="$(new_repo narrow-only)"
+printf 'paths = src/**\n' > "$r/.claude-review.conf"; g git -C "$r" add -A
+if commit_reviews "$r" "only narrow"; then pass "a config-only commit that narrows paths is reviewed"; else fail "a config-only commit that narrows paths is reviewed"; fi
+
 r="$(new_repo stays-off)"
 printf 'enabled = false\n' > "$r/.claude-review.conf"; g git -C "$r" add -A
 g git -C "$r" -c core.hooksPath=/dev/null commit -q -m "disable"
