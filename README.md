@@ -101,7 +101,7 @@ hooks/                        anti-hesitation, campsite, blueprint-session-start
 git-hooks/                    Local post-commit Claude review on commits worth reviewing; a secret scan
                               and an opt-in names guard that run before a commit lands
 bin/merge-scan                How many agent pull requests merged with no person touching them
-bin/stop-scan                 How many of your short messages began with a go-ahead, by what caused the stop
+bin/stop-scan                 How many of your short messages began with a go-ahead, and how many turns ended on a question
 bin/correction-log            One row per correction of which tool, workflow or repository to use
 bin/seen                      One row per outside talk, repository or post judged: adopt, skip or open
 tools/token-audit.py          Measure where your sessions actually spend tokens
@@ -150,7 +150,7 @@ Two checks run before a commit lands. [`pre-commit-secret-scan`](git-hooks/pre-c
 merge-scan --days 30 --samples 5
 ```
 
-[`bin/stop-scan`](bin/stop-scan) reads your Claude Code transcripts and counts the short messages you typed that begin with a go-ahead phrase: "merge it", "next", "keep going". That is a stand-in for messages typed only to move an agent on, and it is a prefix match, so read the samples. It sorts each one by the change that would remove that stop, so a rule about finishing work can be measured before and after. It reads your own transcripts on your own machine and sends nothing anywhere. Its phrase lists are one person's; edit them to match yours.
+[`bin/stop-scan`](bin/stop-scan) reads your Claude Code transcripts and counts the short messages you typed that begin with a go-ahead phrase: "merge it", "next", "keep going". That is a stand-in for messages typed only to move an agent on, and it is a prefix match, so read the samples. It sorts each one by the change that would remove that stop, so a rule about finishing work can be measured before and after. It also counts the questions agents put to you in the Claude desktop app's next-step box when a turn ended, sorted into gates, choices and offers of more work, and by whether you clicked the first button, clicked another, typed, or did not answer. A go-ahead count misses that channel, because the answer is a click. It reads your own transcripts on your own machine and sends nothing anywhere. Its phrase lists are one person's; edit them to match yours.
 
 ```bash
 stop-scan --since 2026-11-01 --samples 3

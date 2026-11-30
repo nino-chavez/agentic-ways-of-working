@@ -21,15 +21,56 @@ before the rule and again after. Compare shares, not counts, because how much
 you type changes too. A gate stop is a correct stop, so do not push the total
 toward zero.
 
+It also counts the questions agents put to you when a turn ended. The Claude
+desktop app closes a turn with a next-step box: a recap and, sometimes, one
+question with buttons (the `wrap_up` tool call; its `ask` is the question). A
+go-ahead count misses this channel, because the answer is a click. Each question
+is sorted by its wording and its buttons:
+
+  gate    wording for a step a person keeps (send, publish, spend, delete,
+          access), or fewer than two buttons, which is an action only you can take
+  choice  two or more buttons that each do something
+  offer   one action and a way to decline: "Build the next part?" / "Not now"
+
+and by how you answered: the first button (the agent's own pick), another
+button, a typed reply, or nothing in that session. A rule that keeps the
+end-of-turn question for gates and choices should make offers rarer. Compare
+offers as a share of the turns that ended with a recap, not as a count. Then
+read the nudge share too: an offer that became a sentence you had to answer by
+typing has moved the cost, not removed it. The last line counts the New task
+cards agents proposed without being asked, the nearest place an offer can move to.
+
+Baseline for the questions (--since 2026-10-30 --until 2026-11-29, one person's
+setup, before any rule about them): 557 questions on 1,239 turns that ended with
+a recap (45%): gate 209, choice 195, offer 153. Of the offers, 82 were answered
+with the first button, 7 with the other, 15 by typing and 49 not at all. Checked
+against one reader's sort of 45 of those questions, the kinds agreed on 37, and
+on offer-or-not for 40. It found 12 offers where the reader found 9, so read the
+offer count as a ceiling. Two wording gaps found in that check were then closed
+("redeploy", "yourself") and the sort was not tested again on fresh questions.
+
 Only messages whose transcript origin is "human" count, so injected prompts and
 other sessions' messages are left out. Lever buckets C-E are regex heuristics
 over the agent's last text; read samples (--samples) before trusting a shift.
-NUDGE, GATE and WAIT below hold one person's phrases, and FINISH_REFUSALS one
-setup's refusal names. Read your own samples, then edit them to match.
+The question kinds are wording and button shape, not meaning. A gate phrased
+without a gate word is filed as a choice or an offer, an offer whose other
+button is a real alternative is filed as a choice, and a gate word used in
+another sense makes a gate. NUDGE, GATE, WAIT, ASK_GATE and DECLINE below hold
+one person's phrases, and FINISH_REFUSALS one setup's refusal names. Read your
+own samples, then edit them to match.
+
+A click on a button arrives as a typed message equal to the button's text, so it
+is counted among the typed messages, and as a nudge when it begins with a
+go-ahead phrase. A button that runs an app action (commit, merge) sends no
+message, so that answer reads as "no reply". A forked or resumed session copies
+its history into a new file; each typed message and each question counts once,
+by its record id. Before 2026-11-29 the copies were counted again, which ran
+the counts about 14% high on one setup and left the shares where they were.
 
 It reads your own transcripts on your own machine and sends nothing anywhere.
 The report prints your most common matching phrases. --samples also prints the
-messages themselves and the end of the agent's text before each.
+messages themselves and the end of the agent's text before each, and the
+agents' questions with their buttons.
 
 Dates are compared with the transcripts' UTC timestamps. If it reports 0 of 0,
 nothing matched: check that the folder holds transcripts, that the window is
@@ -68,12 +109,64 @@ WAIT = re.compile(
 )
 
 
+# A question that names one of these is about a step a person keeps.
+ASK_GATE = re.compile(
+    r"\$\s?\d|\b(?:post(?:s|ed|ing)?(?!-)|(?:re)?publish\w*|send|sent|text (?:\w+ ){0,2}(?:them|him|her)|email|"
+    r"schedul\w*|production|prod|live (?:page|site)s?|spend\w*|credits?|paid|pay|purchase|place the order|charge|"
+    r"access|permission|account|sign[- ]?in|log ?in|password|one-time code|install\w*|delete\w*|"
+    r"force[- ]push|(?:re)?deploy\w*|approve|trust the|yourself|you run)\b",
+    re.I,
+)
+# A button that only says no, or not yet.
+DECLINE = re.compile(
+    r"^(?:no\b|nope|not (?:now|yet)|skip|later|leave|hold|stop|none|nothing|don'?t|do not|keep (?:it|them) as|"
+    r"wait\b|pass\b|park|cancel|let (?:it|them) go|done for now|that'?s (?:all|enough))",
+    re.I,
+)
+ANSWERS = ("first button", "another button", "typed reply", "no reply")
+KINDS = ("gate", "choice", "offer")
+
+
 def text_of(content):
     if isinstance(content, str):
         return content
     if isinstance(content, list):
         return " ".join(b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text")
     return ""
+
+
+def norm(text):
+    return " ".join(str(text).lower().strip().strip(".!").split())
+
+
+def buttons_of(actions):
+    """The text a click on each button would send, in order. An app action has no text, so its name stands in."""
+    if isinstance(actions, str):
+        try:
+            actions = json.loads(actions)
+        except ValueError:
+            actions = []
+    if not isinstance(actions, list):
+        return []
+    out = [norm(a.get("label") or a.get("action") or "") for a in actions if isinstance(a, dict)]
+    return [b for b in out if b]
+
+
+def ask_kind(ask, buttons):
+    if ASK_GATE.search(ask) or len(buttons) < 2:
+        return "gate"
+    if any(DECLINE.search(b) for b in buttons[1:]):
+        return "offer"
+    return "choice"
+
+
+def answer_kind(msg, buttons):
+    m = norm(msg)
+    if buttons and m == buttons[0]:
+        return "first button"
+    if m in buttons:
+        return "another button"
+    return "typed reply"
 
 
 def intent(msg):
@@ -102,12 +195,30 @@ def lever(row):
     return "E  other"
 
 
+def turn_end(block, ts, endings):
+    """Record one wrap_up call and return it if it left a question open.
+
+    The first copy of a call is the one kept, so a later copy in a forked session
+    attaches its answer to the same entry.
+    """
+    inp = block.get("input") if isinstance(block.get("input"), dict) else {}
+    ask = str(inp.get("ask") or "").strip()
+    end = {"ts": ts, "ask": ask, "buttons": buttons_of(inp.get("actions")) if ask else [], "answer": None}
+    key = block.get("id") or id(end)
+    end = endings.setdefault(key, end)
+    return end if end["ask"] else None
+
+
 def scan(since, until):
+    """Return the nudges, the count of typed messages, and the turn endings in the window."""
     rows, typed = [], 0
-    for path in glob.glob(f"{ROOT}/*/*.jsonl"):
+    counted = set()  # ids of typed messages already counted from another copy of the session
+    endings, cards = {}, {}
+    # Sorted, so the copy that is kept, and whose answer counts, does not change between runs.
+    for path in sorted(glob.glob(f"{ROOT}/*/*.jsonl")):
         if os.path.basename(os.path.dirname(path)).startswith(("-private-tmp", "-private-var")):
             continue
-        last_text, before, pending = "", [], None
+        last_text, before, pending, open_ask = "", [], None, None
         with open(path, errors="replace") as fh:
             for line in fh:
                 try:
@@ -121,6 +232,17 @@ def scan(since, until):
                     t = text_of(content).strip()
                     if t:
                         last_text = t
+                    for b in content if isinstance(content, list) else []:
+                        if not isinstance(b, dict) or b.get("type") != "tool_use":
+                            continue
+                        name = str(b.get("name") or "")
+                        if name.endswith("wrap_up"):
+                            # A later recap replaces the box, so it closes an unanswered question.
+                            open_ask = turn_end(b, rec.get("timestamp", ""), endings)
+                        elif name.endswith("start_session"):
+                            inp = b.get("input") if isinstance(b.get("input"), dict) else {}
+                            if inp.get("initiation") == "own_initiative":
+                                cards.setdefault(b.get("id") or id(b), rec.get("timestamp", ""))
                     continue
                 if rec.get("type") != "user" or rec.get("isMeta"):
                     continue
@@ -140,8 +262,16 @@ def scan(since, until):
                     continue
                 ts = rec.get("timestamp", "")
                 human = (rec.get("origin") or {}).get("kind") == "human"
+                if human and open_ask is not None:
+                    # The next message a person typed answers the question; a click sends the button's text.
+                    if open_ask["answer"] is None:
+                        open_ask["answer"] = answer_kind(msg, open_ask["buttons"])
+                    open_ask = None
+                uid = rec.get("uuid")
+                fresh = uid is None or uid not in counted
                 nudge = None
-                if since <= ts < until and human:
+                if since <= ts < until and human and fresh:
+                    counted.add(uid)
                     typed += 1
                     if len(msg.split()) <= 25 and NUDGE.search(msg):
                         nudge = {"ts": ts, "msg": msg[:120], "intent": intent(msg), "prev": last_text[-600:], "before": before, "after": []}
@@ -151,16 +281,45 @@ def scan(since, until):
                 # prompt left that stretch open, and a later refusal was counted against it.
                 pending = nudge
                 last_text, before = "", []
-    return rows, typed
+    turns = {
+        "endings": [e for e in endings.values() if since <= e["ts"] < until],
+        "cards": sum(1 for ts in cards.values() if since <= ts < until),
+    }
+    for e in turns["endings"]:
+        if e["ask"]:
+            e["kind"] = ask_kind(e["ask"], e["buttons"])
+            e["answer"] = e["answer"] or "no reply"
+    return rows, typed, turns
+
+
+def report_questions(turns, samples):
+    ends = turns["endings"]
+    asks = [e for e in ends if e["ask"]]
+    if not ends:
+        print("questions at the end of a turn: none found (no wrap_up calls in these transcripts)")
+        return
+    print(f"questions at the end of a turn: {len(asks)} of {len(ends)} turns that ended with a recap ({100 * len(asks) / len(ends):.0f}%)")
+    print(f"  {'':8}{'count':>6}" + "".join(f"{a:>16}" for a in ANSWERS))
+    for kind in KINDS:
+        group = [e for e in asks if e["kind"] == kind]
+        print(f"  {kind:8}{len(group):6d}" + "".join(f"{sum(1 for e in group if e['answer'] == a):16d}" for a in ANSWERS))
+    print(f"  New task cards proposed without being asked: {turns['cards']}")
+    if samples:
+        random.seed(0)
+        for kind in KINDS:
+            group = sorted((e for e in asks if e["kind"] == kind), key=lambda e: e["ts"])
+            print(f"\n== question: {kind}")
+            for e in random.sample(group, min(samples, len(group))):
+                print(f"- {e['ts'][:16]}  {e['ask'][:120]!r}  buttons {e['buttons']}  -> {e['answer']}")
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--since", default="2026-09-25", help="first day, YYYY-MM-DD (default 2026-09-25, the start of the first window this was run on; pass your own)")
     ap.add_argument("--until", default="9999", help="day to stop before, YYYY-MM-DD (default: no end)")
-    ap.add_argument("--samples", type=int, default=0, help="print N sample stops per lever")
+    ap.add_argument("--samples", type=int, default=0, help="print N sample stops per lever, and N questions per kind")
     args = ap.parse_args()
-    rows, typed = scan(args.since, args.until)
+    rows, typed, turns = scan(args.since, args.until)
     for r in rows:
         r["lever"] = lever(r)
     share = f"{100 * len(rows) / typed:.0f}%" if typed else "n/a"
@@ -178,6 +337,8 @@ def main():
             print(f"\n== {name}")
             for r in random.sample(group, min(args.samples, len(group))):
                 print(f"- {r['ts'][:16]}  {r['msg'][:60]!r}\n    agent ended: {r['prev'][-240:]!r}")
+        print()
+    report_questions(turns, args.samples)
 
 
 if __name__ == "__main__":

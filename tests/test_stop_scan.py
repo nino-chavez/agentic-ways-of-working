@@ -35,6 +35,19 @@ def tool_result(text):
     return {"type": "user", "message": {"content": [{"type": "tool_result", "content": text}]}}
 
 
+def tool_call(name, inp, tool_id, ts="2026-10-01T09:59:00Z"):
+    block = {"type": "tool_use", "id": tool_id, "name": name, "input": inp}
+    return {"type": "assistant", "timestamp": ts, "message": {"content": [block]}}
+
+
+def wrap_up(tool_id, ask=None, buttons=(), ts="2026-10-01T09:59:00Z"):
+    """The desktop app's end-of-turn call: a recap, and a question with buttons when `ask` is given."""
+    inp = {"recap": "The change is merged."}
+    if ask:
+        inp.update(ask=ask, actions=[b if isinstance(b, dict) else {"label": b} for b in buttons])
+    return tool_call("mcp__ccd_turn__wrap_up", inp, tool_id, ts)
+
+
 class ScanTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -52,10 +65,24 @@ class ScanTests(unittest.TestCase):
         (folder / f"{name}.jsonl").write_text("\n".join(lines) + "\n")
 
     def scan(self, since="2026-10-01", until="2026-10-02"):
-        rows, typed_count = ss.scan(since, until)
+        rows, typed_count, _turns = ss.scan(since, until)
         for r in rows:
             r["lever"] = ss.lever(r)
         return rows, typed_count
+
+    def questions(self, since="2026-10-01", until="2026-10-02"):
+        turns = ss.scan(since, until)[2]
+        return [e for e in turns["endings"] if e["ask"]], turns
+
+    def report(self, *flags):
+        out = io.StringIO()
+        argv, sys.argv = sys.argv, ["stop-scan", "--since", "2026-10-01", "--until", "2026-10-02", *flags]
+        try:
+            with contextlib.redirect_stdout(out):
+                ss.main()
+        finally:
+            sys.argv = argv
+        return out.getvalue()
 
     def test_only_messages_a_person_typed_are_counted(self):
         self.session([
@@ -243,6 +270,117 @@ class ScanTests(unittest.TestCase):
         finally:
             sys.argv = argv
         self.assertIn("nudges 0 of 0 typed messages (n/a)", out.getvalue())
+        self.assertIn("questions at the end of a turn: none found", out.getvalue())
+
+    def test_a_question_is_sorted_by_its_wording_and_its_buttons(self):
+        kind = ss.ask_kind
+        self.assertEqual(kind("Build the next part?", ["yes, build it", "not now"]), "offer")
+        self.assertEqual(kind("Look into the slow query?", ["yes, look", "leave it"]), "offer")
+        self.assertEqual(kind("Which layout should I build?", ["the grid", "the list"]), "choice")
+        self.assertEqual(kind("Trim the draft?", ["yes, trim it", "i'll edit first"]), "choice")
+        self.assertEqual(kind("Send the note to the team?", ["send it", "not now"]), "gate")
+        self.assertEqual(kind("Run the test again for about $10?", ["yes, run it", "not now"]), "gate")
+        self.assertEqual(kind("Redeploy the worker?", ["yes, redeploy", "not now"]), "gate")
+        self.assertEqual(kind("Run the post-commit review?", ["yes, run it", "not now"]), "offer")
+        self.assertEqual(kind("Tell me when the tablet is unlocked?", ["it's unlocked now"]), "gate")
+
+    def test_a_turn_that_ended_on_a_recap_alone_is_not_a_question(self):
+        self.session([
+            wrap_up("t1"),
+            wrap_up("t2", "Build the next part?", ["Yes, build it", "Not now"]),
+        ])
+        asks, turns = self.questions()
+        self.assertEqual(len(turns["endings"]), 2)
+        self.assertEqual([(e["ask"], e["kind"], e["buttons"]) for e in asks],
+                         [("Build the next part?", "offer", ["yes, build it", "not now"])])
+
+    def test_the_answer_is_the_next_message_a_person_typed(self):
+        ask = ("Build the next part?", ["Yes, build it", "Not now"])
+        self.session([
+            wrap_up("t1", *ask), typed("Yes, build it."),
+            wrap_up("t2", *ask), typed("not now"),
+            wrap_up("t3", *ask), typed("build it but skip the cache"),
+            wrap_up("t4", *ask), typed("yes, build it", kind="task-notification"),
+            wrap_up("t5", *ask),
+            wrap_up("t6"), typed("yes, build it"),
+        ])
+        asks, _ = self.questions()
+        self.assertEqual([e["answer"] for e in asks], ["first button", "another button", "typed reply", "no reply", "no reply"])
+
+    def test_buttons_can_arrive_as_text_and_an_app_action_has_no_label(self):
+        self.session([
+            tool_call("mcp__ccd_turn__wrap_up", {"recap": "Done.", "ask": "Which one?", "actions": '[{"label": "The grid"}, {"label": "The list"}]'}, "t1"),
+            typed("the list"),
+            wrap_up("t2", "Merge it?", [{"action": "merge"}, "Not yet"]),
+        ])
+        asks, _ = self.questions()
+        self.assertEqual([(e["kind"], e["answer"]) for e in asks], [("choice", "another button"), ("offer", "no reply")])
+        self.assertEqual(asks[1]["buttons"], ["merge", "not yet"])
+
+    def test_a_forked_session_does_not_count_its_copied_history_again(self):
+        first = [
+            wrap_up("t1", "Build the next part?", ["Yes, build it", "Not now"]),
+            typed("merge it", uuid="u1"),
+        ]
+        self.session(first[:1], name="original")
+        self.session(first + [typed("keep going", uuid="u2")], name="fork")
+        rows, typed_count = self.scan()
+        asks, turns = self.questions()
+        self.assertEqual(typed_count, 2)
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(len(turns["endings"]), 1)
+        # The answer was typed only in the fork, and it still reaches the one question.
+        self.assertEqual(asks[0]["answer"], "typed reply")
+        self.session(first, name="fork-2")
+        self.assertEqual(self.scan()[1], 2)
+
+    def test_a_question_outside_the_window_is_left_out(self):
+        self.session([
+            wrap_up("t1", "Build the next part?", ["Yes", "Not now"], ts="2026-09-30T23:59:59Z"),
+            wrap_up("t2", "Build the next part?", ["Yes", "Not now"], ts="2026-10-01T00:00:00Z"),
+            wrap_up("t3", "Build the next part?", ["Yes", "Not now"], ts="2026-10-02T00:00:00Z"),
+        ])
+        self.assertEqual(len(self.questions()[0]), 1)
+
+    def test_only_cards_the_agent_proposed_unasked_are_counted(self):
+        self.session([
+            tool_call("mcp__ccd_session__start_session", {"initiation": "own_initiative", "title": "Tidy the cache"}, "c1"),
+            tool_call("mcp__ccd_session__start_session", {"initiation": "user_asked", "title": "Run the audit"}, "c2"),
+            tool_call("mcp__ccd_session__start_session", {"initiation": "own_initiative", "title": "Later"}, "c3", ts="2026-10-03T10:00:00Z"),
+        ])
+        self.session([tool_call("mcp__ccd_session__start_session", {"initiation": "own_initiative", "title": "Tidy the cache"}, "c1")], name="fork")
+        self.assertEqual(self.questions()[1]["cards"], 1)
+
+    def test_a_tool_call_whose_input_is_not_a_dictionary_is_skipped(self):
+        self.session([
+            tool_call("mcp__ccd_session__start_session", "own_initiative", "c1"),
+            tool_call("mcp__ccd_turn__wrap_up", "Build the next part?", "t1"),
+            wrap_up("t2", "Build the next part?", ["Yes", "Not now"]),
+        ])
+        asks, turns = self.questions()
+        self.assertEqual((len(asks), len(turns["endings"]), turns["cards"]), (1, 2, 0))
+
+    def test_when_two_copies_answer_differently_the_first_file_by_name_wins(self):
+        ask = wrap_up("t1", "Build the next part?", ["Yes", "Not now"])
+        self.session([ask, typed("not now", uuid="u2")], name="b-fork")
+        self.session([ask, typed("yes", uuid="u1")], name="a-original")
+        self.assertEqual(self.questions()[0][0]["answer"], "first button")
+
+    def test_the_report_counts_questions_by_kind_and_answer(self):
+        self.session([
+            wrap_up("t1"),
+            wrap_up("t2", "Build the next part?", ["Yes, build it", "Not now"]), typed("yes, build it"),
+            wrap_up("t3", "Look into the slow query?", ["Yes, look", "Leave it"]),
+            wrap_up("t4", "Send the note to the team?", ["Send it", "Not now"]), typed("not now"),
+            tool_call("mcp__ccd_session__start_session", {"initiation": "own_initiative"}, "c1"),
+        ])
+        text = self.report("--samples", "1")
+        self.assertIn("questions at the end of a turn: 3 of 4 turns that ended with a recap (75%)", text)
+        cells = {line.split()[0]: line.split()[1:] for line in text.splitlines() if line.split()[:1] and line.split()[0] in ss.KINDS}
+        self.assertEqual(cells, {"gate": ["1", "0", "1", "0", "0"], "choice": ["0", "0", "0", "0", "0"], "offer": ["2", "1", "0", "0", "1"]})
+        self.assertIn("New task cards proposed without being asked: 1", text)
+        self.assertIn("== question: offer", text)
+        self.assertIn("'Send the note to the team?'  buttons ['send it', 'not now']  -> another button", text)
 
 
 if __name__ == "__main__":
