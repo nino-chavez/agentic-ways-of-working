@@ -102,12 +102,13 @@ git-hooks/                    Local post-commit Claude review on commits worth r
                               and an opt-in names guard that run before a commit lands
 bin/merge-scan                How many agent pull requests merged with no person touching them
 bin/stop-scan                 How many of your short messages began with a go-ahead, and how many turns ended on a question
+bin/repeat-scan               What you and your agents keep doing by hand, and how many hours a year each repeat is worth
 bin/correction-log            One row per correction of which tool, workflow or repository to use
 bin/seen                      One row per outside talk, repository or post judged: adopt, skip or open
 tools/token-audit.py          Measure where your sessions actually spend tokens
 statusline.py                 Context-usage statusline — the /clear signal
-docs/                         Analysis & essays — a working day, token audit, session retention,
-                              substrate convergence
+docs/                         Analysis & essays — a working day, automation break-even, token audit,
+                              session retention, substrate convergence
 install.sh                    Symlinks it all into ~/.claude, links bin/ into ~/.local/bin, wires the hooks
 ```
 
@@ -154,6 +155,12 @@ merge-scan --days 30 --samples 5
 
 ```bash
 stop-scan --since 2026-11-01 --samples 3
+```
+
+[`bin/repeat-scan`](bin/repeat-scan) reads your Claude Code and Codex transcripts and counts two kinds of repeat: short requests you typed ("merge it", "what's next") and shell work your agents rebuilt by hand (a wait loop, a branch teardown). For each family it prints the runs a year and the hours a year each saved minute is worth, which is the break-even table from [xkcd 1205](https://xkcd.com/1205/) with a one-year horizon. A family is a regular expression in [`tools/repeat-scan/patterns.txt`](tools/repeat-scan/patterns.txt), and the starter set is one person's, so the report ends with what matched nothing; add lines until that list is one-offs. It reads your own transcripts on your own machine, replaces key-shaped strings before it prints, and sends nothing anywhere. The counts do not say what to build: [`docs/automation-break-even.md`](docs/automation-break-even.md) is the method for deciding, and most rows end in leaving it alone, fixing the routing to a helper that exists, or writing one rule.
+
+```bash
+repeat-scan --since 2026-10-01 --samples 3
 ```
 
 [`bin/correction-log`](bin/correction-log) writes one row each time you tell an agent it used the wrong tool, workflow or repository: not this, use that, and where the rule lives. With no settings the rows stay in a file on your machine. Point it at a git repository of yours and it publishes each batch of new rows as one pull request that merges itself once its checks pass, with nothing checked out and your working files left as they are. Its header lists the four settings, what publishing needs, and what leaves the machine.

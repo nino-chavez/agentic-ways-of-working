@@ -1,0 +1,498 @@
+#!/usr/bin/env python3
+"""repeat-scan — what you and your agents keep doing by hand, and how much time each repeat is worth.
+
+Reads your own agent transcripts on your own machine and sends nothing anywhere:
+
+  Claude Code   ~/.claude/projects/**/*.jsonl
+  Codex         ~/.codex/sessions/**/*.jsonl and ~/.codex/archived_sessions/**/*.jsonl
+
+It counts two kinds of repeat over a window (the last 61 days unless you pass one):
+
+  typed     short requests a person typed, sorted into families by patterns.txt
+            ("merge it", "what's next", "clean up the branches")
+  command   shell commands an agent ran, sorted the same way
+            (a hand-rolled wait loop, a worktree teardown, a port hunt)
+
+For each family it prints the runs in the window, how many sessions they came
+from, the runs a year at that rate, and the hours a year each minute saved per
+run would give back. That last number is the break-even rule from xkcd 1205
+with a one-year horizon:
+
+  hours worth spending = runs a year x minutes saved per run / 60
+
+For typed families it also prints the median wait: the minutes between the
+agent's last words and the message. Read it as a ceiling on the time a run
+costs, not a measurement. You may have been doing other work.
+
+What matches no family is where your own repeats hide, because the starter
+patterns are one person's. So the report ends with the most common openers
+(first three words) of unmatched typed messages and the most common command
+shapes (program and subcommand) nobody has a pattern for. Add a line to
+patterns.txt for each one that is a real job, then run it again.
+
+The starter patterns are tools/repeat-scan/patterns.txt in this repository, and
+that is the default. Copy the file somewhere of your own before you edit it, and
+pass it with --patterns, so a later pull does not fight your changes. The blank
+worksheet is tools/repeat-scan/worksheet.csv. docs/automation-break-even.md has
+the method: what to do with the counts once you have them.
+
+Privacy and safety:
+  - The report holds counts, family names, openers and command shapes only.
+  - Key-shaped strings are replaced before any matching or printing, and an
+    opener that held one is dropped.
+  - --samples N prints N redacted messages or commands per family, cut to 100
+    characters, to your own terminal. Do not paste samples into a shared file.
+  - --csv writes the counts as worksheet rows. It never writes samples.
+
+Counting rules, so the numbers can be checked:
+  - A typed message is a Claude Code record with origin kind "human", or a
+    Codex user message with the context the app adds taken off, that does
+    not start with "<" or "[" and is at most
+    1,500 characters. Longer ones are pasted briefs and are counted apart.
+  - A forked or resumed session copies its history into a new file. Each typed
+    message and each command counts once, by its record id; Codex messages
+    with no id count once per session, text and timestamp.
+  - A command can match several command families and counts once in each.
+  - Command shapes are read from Claude Code's Bash calls and from the
+    commands newer Codex versions log as run. Older Codex files hold only a
+    script that wraps the commands; those are matched against the patterns
+    but not broken into shapes. Shell plumbing (cd, grep, head, loops)
+    and anything after a here-document marker are left out of the shapes.
+  - "sessions" counts transcript files. A subagent's transcript is its own file.
+  - Dates are compared with the transcripts' UTC timestamps.
+
+If it reports 0 typed messages, check that the folders hold transcripts, that
+the window is right, and that your Claude Code version marks a typed message
+with an origin of kind "human" (--any-origin drops that test).
+
+Usage:
+  repeat-scan [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--patterns FILE]
+              [--csv OUT.csv] [--samples N] [--min N] [--top N] [--any-origin]
+              [--claude-root DIR] [--codex-root DIR ...] [--no-codex]
+"""
+import argparse
+import collections
+import csv
+import datetime
+import glob
+import json
+import os
+import random
+import re
+import statistics
+import sys
+
+CLAUDE_ROOT = os.path.expanduser("~/.claude/projects")
+CODEX_ROOTS = [os.path.expanduser("~/.codex/sessions"), os.path.expanduser("~/.codex/archived_sessions")]
+# realpath, not abspath: the installer links this file into ~/.local/bin.
+HERE = os.path.dirname(os.path.realpath(__file__))
+DEFAULT_PATTERNS = os.path.normpath(os.path.join(HERE, "..", "tools", "repeat-scan", "patterns.txt"))
+MAX_TYPED = 1500
+REDACTED = "[redacted]"
+
+# Key shapes. A scan that prints a credential is worse than no scan, so this runs first.
+SECRET = re.compile(
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)"
+    r"|\b(?:sk|pk|rk)[-_](?:live|test|proj|ant|or|admin)?[-_A-Za-z0-9]{16,}"
+    r"|\bgh[pousr]_[A-Za-z0-9]{20,}|\bgithub_pat_[A-Za-z0-9_]{20,}"
+    r"|\bAKIA[0-9A-Z]{16}\b|\bAIza[0-9A-Za-z_-]{30,}|\bxox[abprs]-[A-Za-z0-9-]{10,}"
+    r"|\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{5,}"
+    r"|(?i:\b(?:password|passwd|secret|token|api[_-]?key|bearer)\b[\"']?\s*[:= ]\s*[\"']?[^\s\"']{6,})"
+    r"|\b(?=[A-Za-z0-9_-]*[0-9])(?=[A-Za-z0-9_-]*[A-Za-z])[A-Za-z0-9_-]{32,}\b",
+    re.S,
+)
+# Programs whose second word names the job (git worktree, gh pr, npm run).
+TWO_WORD = {
+    "git", "gh", "npm", "pnpm", "yarn", "bun", "npx", "docker", "kubectl", "cargo", "go", "op", "brew",
+    "wrangler", "supabase", "launchctl", "aws", "gcloud", "az", "terraform", "make", "uv", "pip", "pip3",
+    "poetry", "dotnet", "mvn", "gradle", "bundle", "rails", "php", "composer", "systemctl", "xcrun",
+}
+# Shell plumbing and keywords. They appear in almost every command and name no job.
+PLUMBING = set(
+    "cd echo printf head tail cat ls grep rg sed awk cut sort uniq wc tr xargs tee find test true false export set "
+    "source read for while until do done if then elif else fi case esac in function return local shift wait "
+    "mkdir touch cp mv rm ln chmod pwd which date basename dirname python python3 node bash sh zsh import from print const let var def fn class the not".split()
+)
+WORD = re.compile(r"^[a-z][a-z0-9:_-]{0,24}$")
+ASSIGN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+
+
+def redact(text):
+    return SECRET.sub(REDACTED, text)
+
+
+def text_of(content):
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return " ".join(
+            str(b.get("text", "")) for b in content if isinstance(b, dict) and b.get("type") in ("text", "input_text", "output_text")
+        )
+    return ""
+
+
+def load_patterns(path):
+    """Lines of `kind family max_words regex`. First match wins for typed; all matches count for commands."""
+    out = {"typed": [], "command": []}
+    if not os.path.isfile(path):
+        sys.exit(f"repeat-scan: no patterns file at {path}. Pass --patterns FILE. The starter set is "
+                 "tools/repeat-scan/patterns.txt in the repository this command came from.")
+    with open(path) as fh:
+        for n, line in enumerate(fh, 1):
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split(None, 3)
+            if len(parts) != 4 or parts[0] not in out or not parts[2].isdigit():
+                sys.exit(f"{path}:{n}: expected `typed|command family max_words regex`")
+            try:
+                out[parts[0]].append((parts[1], int(parts[2]), re.compile(parts[3], re.I)))
+            except re.error as err:
+                sys.exit(f"{path}:{n}: bad regex: {err}")
+    return out
+
+
+def typed_family(msg, patterns):
+    words = len(msg.split())
+    for family, max_words, rx in patterns:
+        if (not max_words or words <= max_words) and rx.search(msg):
+            return family
+    return None
+
+
+def opener(msg):
+    """First three words, letters only. None when a word was redacted or is not a plain word."""
+    words = msg.lower().split()[:3]
+    if any(REDACTED in w for w in words):
+        return None
+    words = [re.sub(r"[^a-z']", "", w) for w in words]
+    words = [w for w in words if w]
+    if not words or any(len(w) > 20 for w in words):
+        return None
+    return " ".join(words)
+
+
+def shapes(command):
+    """The program, and its subcommand for programs that have one, of each simple command in a line."""
+    out = []
+    command = command.split("<<", 1)[0]  # a here-document's body is input, not commands
+    for part in re.split(r"&&|\|\||[;|\n]", command):
+        toks = part.split()
+        while toks and (ASSIGN.match(toks[0]) or toks[0] in ("sudo", "time", "env", "command", "exec", "then", "do", "else", "(", "{")):
+            toks = toks[1:]
+        if not toks:
+            continue
+        prog = os.path.basename(toks[0])
+        if prog == "git" and len(toks) > 2 and toks[1] == "-C":
+            toks = [toks[0]] + toks[3:]
+        if not WORD.match(prog) or prog in PLUMBING:
+            continue
+        if prog in TWO_WORD and len(toks) > 1 and WORD.match(toks[1]):
+            out.append(f"{prog} {toks[1]}")
+        else:
+            out.append(prog)
+    return out
+
+
+def minutes_between(earlier, later):
+    try:
+        a = datetime.datetime.fromisoformat(earlier.replace("Z", "+00:00"))
+        b = datetime.datetime.fromisoformat(later.replace("Z", "+00:00"))
+    except (ValueError, AttributeError):
+        return None
+    gap = (b - a).total_seconds() / 60
+    return gap if gap >= 0 else None
+
+
+class Tally:
+    def __init__(self, patterns):
+        self.patterns = patterns
+        self.typed = collections.defaultdict(lambda: {"runs": 0, "sessions": set(), "waits": [], "samples": []})
+        self.cmd = collections.defaultdict(lambda: {"runs": 0, "sessions": set(), "samples": []})
+        self.openers = collections.defaultdict(lambda: {"runs": 0, "sessions": set()})
+        self.shapes = collections.defaultdict(lambda: {"runs": 0, "sessions": set()})
+        self.typed_total = self.typed_unmatched = self.long = self.cmd_total = 0
+        self.harness = collections.Counter()
+        self.codex_other_tools = collections.Counter()
+        self.seen = set()
+
+    def add_typed(self, key, session, harness, msg, wait):
+        if key in self.seen:
+            return
+        self.seen.add(key)
+        if len(msg) > MAX_TYPED:
+            self.long += 1
+            return
+        msg = " ".join(redact(msg).split())
+        self.typed_total += 1
+        self.harness[harness] += 1
+        family = typed_family(msg, self.patterns["typed"])
+        if family is None:
+            self.typed_unmatched += 1
+            op = opener(msg)
+            if op:
+                self.openers[op]["runs"] += 1
+                self.openers[op]["sessions"].add(session)
+            return
+        row = self.typed[family]
+        row["runs"] += 1
+        row["sessions"].add(session)
+        row["samples"].append(msg[:100])
+        if wait is not None:
+            row["waits"].append(wait)
+
+    def add_command(self, key, session, command, with_shapes):
+        if key in self.seen:
+            return
+        self.seen.add(key)
+        command = redact(command)
+        self.cmd_total += 1
+        hit = False
+        for family, _, rx in self.patterns["command"]:
+            if rx.search(command):
+                hit = True
+                row = self.cmd[family]
+                row["runs"] += 1
+                row["sessions"].add(session)
+                row["samples"].append(" ".join(command.split())[:100])
+        if with_shapes and not hit:
+            for shape in set(shapes(command)):
+                self.shapes[shape]["runs"] += 1
+                self.shapes[shape]["sessions"].add(session)
+
+
+def in_window(ts, since, until):
+    return bool(ts) and since <= ts[:10] < until
+
+
+def scan_claude(root, tally, since, until, any_origin):
+    # Sorted, so the copy of a forked record that is kept does not change between runs.
+    for path in sorted(glob.glob(os.path.join(root, "**", "*.jsonl"), recursive=True)):
+        session = os.path.relpath(path, root)
+        last_agent = None
+        with open(path, errors="replace") as fh:
+            for line in fh:
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                ts = rec.get("timestamp") or ""
+                content = (rec.get("message") or {}).get("content") if isinstance(rec.get("message"), dict) else None
+                if rec.get("type") == "assistant":
+                    last_agent = ts or last_agent
+                    for b in content if isinstance(content, list) else []:
+                        if isinstance(b, dict) and b.get("type") == "tool_use" and b.get("name") == "Bash" and in_window(ts, since, until):
+                            command = (b.get("input") or {}).get("command") if isinstance(b.get("input"), dict) else None
+                            if isinstance(command, str) and command.strip():
+                                tally.add_command(b.get("id") or (session, ts, command), session, command, True)
+                    continue
+                if rec.get("type") != "user" or rec.get("isMeta") or rec.get("isSidechain"):
+                    continue
+                if isinstance(content, list) and any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
+                    continue
+                origin = rec.get("origin") if isinstance(rec.get("origin"), dict) else {}
+                if not any_origin and origin.get("kind") != "human":
+                    continue
+                msg = text_of(content).strip()
+                if not msg or msg.startswith(("<", "[")) or not in_window(ts, since, until):
+                    continue
+                wait = minutes_between(last_agent, ts) if last_agent else None
+                tally.add_typed(rec.get("uuid") or (session, ts, msg), session, "claude", msg, wait)
+
+
+# Codex tools that run shell commands. Others (apply_patch, a question to the user) are not commands.
+# A name missing from this set is listed at the end of the report, so an undercount is not silent.
+CODEX_SHELL_TOOLS = {"shell", "shell_command", "exec", "exec_command", "unified_exec", "local_shell", "container.exec", "js"}
+
+
+def codex_command(payload):
+    if payload.get("type") != "local_shell_call" and payload.get("name") not in CODEX_SHELL_TOOLS:
+        return None
+    raw = payload.get("input", payload.get("arguments"))
+    if not isinstance(raw, str):
+        return None
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return raw
+    if isinstance(data, dict):
+        for key in ("command", "cmd", "code"):
+            value = data.get(key)
+            if isinstance(value, list):
+                return " ".join(str(v) for v in value)
+            if isinstance(value, str):
+                return value
+        return None
+    return raw
+
+
+def codex_typed_text(content):
+    """The typed part of a Codex user message. Parts that open with a tag are context the app added."""
+    if isinstance(content, str):
+        return content.strip()
+    parts = [str(b.get("text", "")).strip() for b in content or [] if isinstance(b, dict) and b.get("type") in ("text", "input_text")]
+    return " ".join(p for p in parts if p and not p.startswith(("<", "[")))
+
+
+def scan_codex(roots, tally, since, until):
+    for root in roots:
+        for path in sorted(glob.glob(os.path.join(root, "**", "*.jsonl"), recursive=True)):
+            session, last_agent = os.path.relpath(path, root), None
+            wrapped, ran = [], []  # tool-call wrappers, and the commands newer versions log as run
+            with open(path, errors="replace") as fh:
+                for line in fh:
+                    try:
+                        rec = json.loads(line)
+                    except ValueError:
+                        continue
+                    payload = rec.get("payload") if isinstance(rec, dict) and isinstance(rec.get("payload"), dict) else None
+                    if payload is None:
+                        continue
+                    ts = rec.get("timestamp") or ""
+                    if rec.get("type") == "session_meta":
+                        session = str(payload.get("session_id") or payload.get("id") or session)
+                        continue
+                    if rec.get("type") == "event_msg" and payload.get("type") == "item_completed":
+                        item = payload.get("item") if isinstance(payload.get("item"), dict) else {}
+                        command = item.get("command")
+                        if isinstance(command, list):
+                            # ["/bin/zsh", "-lc", "<the command>"] is the usual form.
+                            shell_c = len(command) >= 3 and str(command[1]) in ("-c", "-lc")
+                            command = str(command[2]) if shell_c else " ".join(str(c) for c in command)
+                        if item.get("type") == "CommandExecution" and isinstance(command, str) and command.strip() and in_window(ts, since, until):
+                            ran.append((item.get("id") or (session, ts, command), command))
+                        continue
+                    if rec.get("type") != "response_item":
+                        continue
+                    kind = payload.get("type")
+                    if kind in ("function_call", "custom_tool_call", "local_shell_call"):
+                        command = codex_command(payload)
+                        if command is None and in_window(ts, since, until):
+                            tally.codex_other_tools[str(payload.get("name") or kind)] += 1
+                        if command and command.strip() and in_window(ts, since, until):
+                            wrapped.append((payload.get("call_id") or payload.get("id") or (session, ts, command), command))
+                    elif kind == "message" and payload.get("role") == "assistant":
+                        last_agent = ts or last_agent
+                    elif kind == "message" and payload.get("role") == "user":
+                        msg = codex_typed_text(payload.get("content"))
+                        if not msg or msg.startswith(("<", "[")) or not in_window(ts, since, until):
+                            continue
+                        wait = minutes_between(last_agent, ts) if last_agent else None
+                        tally.add_typed(payload.get("id") or (session, ts, msg), session, "codex", msg, wait)
+            # A file that logs the commands themselves is counted from those; the wrappers would count them twice.
+            for key, command in ran or wrapped:
+                tally.add_command(key, session, command, bool(ran))
+
+
+def rows_of(tally, days):
+    """One worksheet row per family: kind, family, runs, sessions, runs a year, median wait, hours a year per minute saved."""
+    rows = []
+    for kind, table in (("typed", tally.typed), ("command", tally.cmd)):
+        for family, row in table.items():
+            per_year = row["runs"] * 365.0 / days
+            waits = row.get("waits") or []
+            wait = statistics.median(waits) if len(waits) >= 5 else None
+            rows.append({
+                "kind": kind, "family": family, "runs": row["runs"], "sessions": len(row["sessions"]),
+                "per_year": per_year, "wait": wait, "hours_per_minute": per_year / 60, "samples": row["samples"],
+            })
+    rows.sort(key=lambda r: (r["kind"] != "typed", -r["runs"]))
+    return rows
+
+
+def report(tally, rows, since, until, days, minimum, samples, top_n=15):
+    harness = ", ".join(f"{k} {v}" for k, v in sorted(tally.harness.items())) or "none"
+    print(f"repeat-scan  {since} to {until} ({days} days)")
+    print(f"typed messages {tally.typed_total} ({harness}); pasted briefs over {MAX_TYPED} characters left out: {tally.long}")
+    print(f"agent shell commands {tally.cmd_total}\n")
+    for kind, title in (("typed", "TYPED BY A PERSON"), ("command", "RUN BY AN AGENT")):
+        print(title)
+        print(f"  {'family':<22}{'runs':>6}{'sessions':>10}{'runs/yr':>9}{'median wait':>13}{'h/yr per min saved':>20}")
+        for r in rows:
+            if r["kind"] != kind or r["runs"] < minimum:
+                continue
+            wait = f"{r['wait']:.1f} min" if r["wait"] is not None else "-"
+            print(f"  {r['family']:<22}{r['runs']:>6}{r['sessions']:>10}{r['per_year']:>9.0f}{wait:>13}{r['hours_per_minute']:>20.1f}")
+        print()
+    if tally.typed_total:
+        print(f"typed messages that fit no family: {tally.typed_unmatched} of {tally.typed_total} ({100 * tally.typed_unmatched / tally.typed_total:.0f}%)")
+    for title, table in (("most common openers with no family", tally.openers), ("most common command shapes with no family", tally.shapes)):
+        top = sorted(table.items(), key=lambda kv: -kv[1]["runs"])[:top_n]
+        top = [(k, v) for k, v in top if v["runs"] >= minimum]
+        print(f"{title} (add a line to the patterns file for each real job):")
+        for name, v in top:
+            print(f"  {v['runs']:>6}  in {len(v['sessions']):>4} sessions  {name}")
+        if not top:
+            print("  none")
+        print()
+    if tally.codex_other_tools:
+        names = ", ".join(f"{k} {v}" for k, v in tally.codex_other_tools.most_common(8))
+        print(f"Codex tool calls not counted as commands: {names}")
+        print("  (if one of these runs shell commands, add its name to CODEX_SHELL_TOOLS in this script)\n")
+    if samples:
+        random.seed(0)
+        print("SAMPLES (redacted; your terminal only)")
+        for r in rows:
+            if r["runs"] < minimum:
+                continue
+            print(f"== {r['kind']} {r['family']}")
+            for s in random.sample(r["samples"], min(samples, len(r["samples"]))):
+                print(f"  - {s!r}")
+
+
+COLUMNS = [
+    "kind", "family", "runs_in_window", "sessions", "runs_per_year", "median_wait_minutes",
+    "minutes_saved_per_run", "hours_per_year_worth_spending", "existing_helper", "rule_tried_first",
+    "build_estimate_hours", "decision", "recheck_date",
+]
+
+
+def write_csv(path, rows, minimum):
+    with open(path, "w", newline="") as fh:
+        out = csv.writer(fh)
+        out.writerow(COLUMNS)
+        for r in rows:
+            if r["runs"] < minimum:
+                continue
+            wait = f"{r['wait']:.1f}" if r["wait"] is not None else ""
+            out.writerow([r["kind"], r["family"], r["runs"], r["sessions"], f"{r['per_year']:.0f}", wait, "", "", "", "", "", "", ""])
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    today = datetime.datetime.now(datetime.timezone.utc).date()
+    ap.add_argument("--since", help="first day, YYYY-MM-DD (default: 61 days before --until)")
+    ap.add_argument("--until", help="day to stop before, YYYY-MM-DD (default: tomorrow, UTC)")
+    ap.add_argument("--patterns", default=DEFAULT_PATTERNS, help="family patterns (default: tools/repeat-scan/patterns.txt in this repository)")
+    ap.add_argument("--csv", help="also write the counts as worksheet rows")
+    ap.add_argument("--samples", type=int, default=0, help="print N redacted samples per family")
+    ap.add_argument("--min", type=int, default=3, help="leave out anything seen fewer than N times (default 3)")
+    ap.add_argument("--top", type=int, default=15, help="how many unmatched openers and command shapes to list (default 15)")
+    ap.add_argument("--any-origin", action="store_true", help="count Claude Code user messages that carry no human origin mark")
+    ap.add_argument("--claude-root", default=CLAUDE_ROOT)
+    ap.add_argument("--codex-root", action="append", help="repeatable; default ~/.codex/sessions and ~/.codex/archived_sessions")
+    ap.add_argument("--no-codex", action="store_true")
+    args = ap.parse_args(argv)
+    try:
+        until = datetime.date.fromisoformat(args.until) if args.until else today + datetime.timedelta(days=1)
+        since = datetime.date.fromisoformat(args.since) if args.since else until - datetime.timedelta(days=61)
+    except ValueError:
+        sys.exit("dates are YYYY-MM-DD")
+    days = (until - since).days
+    if days <= 0:
+        sys.exit("--since must be before --until")
+    tally = Tally(load_patterns(args.patterns))
+    scan_claude(args.claude_root, tally, since.isoformat(), until.isoformat(), args.any_origin)
+    if not args.no_codex:
+        scan_codex(args.codex_root or CODEX_ROOTS, tally, since.isoformat(), until.isoformat())
+    rows = rows_of(tally, days)
+    report(tally, rows, since.isoformat(), until.isoformat(), days, args.min, args.samples, args.top)
+    if args.csv:
+        write_csv(args.csv, rows, args.min)
+        print(f"worksheet rows written to {args.csv}")
+
+
+if __name__ == "__main__":
+    main()
