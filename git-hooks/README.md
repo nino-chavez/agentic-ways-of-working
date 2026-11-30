@@ -184,6 +184,18 @@ and unwritable-path history cases.
 `RUNNER=<path> bash git-hooks/claude-review-run.test.sh` runs the same
 assertions against another copy of the runner.
 
+## Regression test for the review trigger
+
+```sh
+bash git-hooks/post-commit.test.sh
+```
+
+Stubs the reviewer and checks which commits start a review. It exists because
+`post-commit` let bash expand the `paths` globs against the files on disk, so
+deleting a watched file never matched once another file still matched the same
+glob (found 2026-11-30). `HOOK=<path>` runs the same assertions against another
+copy of the hook.
+
 ## When a review fails
 
 `last-review.md.err` holds the error, the notification says **FAILED** rather
