@@ -1,0 +1,53 @@
+# Family patterns for repeat-scan.
+#
+# One line per family:   kind  family  max_words  regex
+#
+#   kind       typed    a request a person typed
+#              command  a shell command an agent ran
+#   family     one word, your name for the job
+#   max_words  typed only: skip messages longer than this (0 = any length).
+#              Short limits keep "merge it" apart from a long brief that mentions merging.
+#   regex      Python regular expression, case ignored, matched anywhere in the text
+#
+# Typed lines are tried top to bottom and the first match wins, so put the
+# narrow families first. A command counts once in every command family it matches.
+#
+# These are a starter set, generalized from one person's sessions. Run the scan,
+# read the "no family" lists at the end of the report, and add your own lines.
+
+# --- typed by a person -------------------------------------------------------
+typed  closeout      25  \b(close ?out|wrap (it |this |things )?up|end (the |this )?session|hand ?off)\b
+typed  cleanup       25  \b(clean ?up|delete (the |old |merged )?branch|remove (the )?worktree|prune|tidy)\b
+typed  ship          25  \b(commit|push|merge|open (a|the) (pr|pull request)|ship( it)?|land it|deploy|release)\b
+typed  still_broken  40  \b(still (broken|failing|not working|wrong|happening)|same (error|issue|problem)|didn'?t work|not fixed|try again)\b
+typed  orient        40  \b(catch me up|where (did|were) we|where are we|pick up where|what were we|remind me (what|where)|orient)\b
+typed  whats_next    15  \b(what'?s next|what next|next steps?|what'?s left|what remains|anything else)\b
+typed  status        15  ^\W*(status|progress|update\??$|how'?s it going|is it done|did (it|that) (work|finish|pass))
+typed  approve       15  ^\W*(ok(ay)?[, ]+)?(approved?|lgtm|looks good|sounds good|agreed|yes[, ]+(do|go|please|all|\w+ (it|them|both|all))|do (it|all|both|that)|go ahead|go for it)\b
+typed  nudge          8  ^\W*(ok(ay)?[, ]*)?(continue|go( on)?|proceed|keep going|carry on|next|yes|yep|resume|retry)\W*$
+typed  open_show     25  \b(open (it|that|this|the (page|file|app|site|link))|show me|let me see|screenshot|pull (it|that) up)\b
+typed  run_tests     25  \b(run (the |all (the )?)?(tests?|suite|checks?|lint|build)|re-?run)\b
+typed  review        40  \b(review|audit|double[- ]check|sanity check|look (this|it) over)\b
+typed  recap         40  \b(recap|summari[sz]e|tl;?dr|what changed|what did (you|we) (do|change))\b
+typed  dispatch      60  \b(dispatch|in parallel|sub-?agents?|spin up|fan out|delegate)\b
+typed  message       60  \b(draft|write|send) (a |an |the )?(reply|email|message|note|dm|text)\b
+
+# --- run by an agent ---------------------------------------------------------
+command  worktree_add     0  \bgit (-C \S+ )?worktree add\b
+command  worktree_remove  0  \bgit (-C \S+ )?worktree (remove|prune)\b
+command  branch_delete    0  \bgit (-C \S+ )?(branch -[dD]|push \S+ (--delete|:))
+command  pr_create        0  \bgh pr create\b
+command  pr_merge         0  \bgh pr merge\b
+command  ci_poll          0  \bgh (pr checks|run (watch|view|list))\b
+command  sleep_wait       0  (^|[;&|\n]\s*)sleep \d
+command  poll_loop        0  \b(while|until)\b[^\n]{0,200}\bsleep\b
+command  port_hunt        0  \b(lsof -[a-zA-Z]*i|netstat|ss -[a-z]*l)\b
+command  process_hunt     0  \b(pgrep|ps (-[a-zA-Z]+|aux)|pkill|kill -?\d*)\b
+command  disk_hunt        0  \b(du -[a-zA-Z]+|df -[a-zA-Z]+)\b
+command  inline_script    0  \b(python3? (-c|- ?<<)|node -e|ruby -e|perl -e)
+command  json_pick        0  \bjq\b
+command  secret_read      0  \b(op (read|item get)|aws secretsmanager|vault (read|kv get)|security find-generic-password)\b
+command  transcript_scan  0  \b(grep|rg)\b[^\n]{0,200}\.jsonl\b
+command  dependency_install 0  \b(npm (ci|install)|pnpm install|yarn install|pip3? install|bundle install|cargo fetch)\b
+command  test_run         0  \b(npm (run )?test|pnpm test|yarn test|pytest|cargo test|go test|vitest|jest|playwright test)\b
+command  dev_server       0  \b(npm run (dev|start)|pnpm dev|yarn dev|vite( |$)|next dev|wrangler dev|rails s(erver)?\b)
