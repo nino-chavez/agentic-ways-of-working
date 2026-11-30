@@ -214,7 +214,8 @@ def scan(since, until):
     rows, typed = [], 0
     counted = set()  # ids of typed messages already counted from another copy of the session
     endings, cards = {}, {}
-    for path in glob.glob(f"{ROOT}/*/*.jsonl"):
+    # Sorted, so the copy that is kept, and whose answer counts, does not change between runs.
+    for path in sorted(glob.glob(f"{ROOT}/*/*.jsonl")):
         if os.path.basename(os.path.dirname(path)).startswith(("-private-tmp", "-private-var")):
             continue
         last_text, before, pending, open_ask = "", [], None, None
@@ -238,8 +239,10 @@ def scan(since, until):
                         if name.endswith("wrap_up"):
                             # A later recap replaces the box, so it closes an unanswered question.
                             open_ask = turn_end(b, rec.get("timestamp", ""), endings)
-                        elif name.endswith("start_session") and (b.get("input") or {}).get("initiation") == "own_initiative":
-                            cards.setdefault(b.get("id") or id(b), rec.get("timestamp", ""))
+                        elif name.endswith("start_session"):
+                            inp = b.get("input") if isinstance(b.get("input"), dict) else {}
+                            if inp.get("initiation") == "own_initiative":
+                                cards.setdefault(b.get("id") or id(b), rec.get("timestamp", ""))
                     continue
                 if rec.get("type") != "user" or rec.get("isMeta"):
                     continue

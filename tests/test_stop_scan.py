@@ -351,6 +351,21 @@ class ScanTests(unittest.TestCase):
         self.session([tool_call("mcp__ccd_session__start_session", {"initiation": "own_initiative", "title": "Tidy the cache"}, "c1")], name="fork")
         self.assertEqual(self.questions()[1]["cards"], 1)
 
+    def test_a_tool_call_whose_input_is_not_a_dictionary_is_skipped(self):
+        self.session([
+            tool_call("mcp__ccd_session__start_session", "own_initiative", "c1"),
+            tool_call("mcp__ccd_turn__wrap_up", "Build the next part?", "t1"),
+            wrap_up("t2", "Build the next part?", ["Yes", "Not now"]),
+        ])
+        asks, turns = self.questions()
+        self.assertEqual((len(asks), len(turns["endings"]), turns["cards"]), (1, 2, 0))
+
+    def test_when_two_copies_answer_differently_the_first_file_by_name_wins(self):
+        ask = wrap_up("t1", "Build the next part?", ["Yes", "Not now"])
+        self.session([ask, typed("not now", uuid="u2")], name="b-fork")
+        self.session([ask, typed("yes", uuid="u1")], name="a-original")
+        self.assertEqual(self.questions()[0][0]["answer"], "first button")
+
     def test_the_report_counts_questions_by_kind_and_answer(self):
         self.session([
             wrap_up("t1"),
