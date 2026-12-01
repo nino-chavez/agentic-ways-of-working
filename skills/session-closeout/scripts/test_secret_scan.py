@@ -251,6 +251,48 @@ class SecretScanTest(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout)
         self.assertIn("SECRET_SCAN_CLEAN", r.stdout)
 
+    def test_credential_inside_a_url(self):
+        # Regression (2026-11-30): `git remote get-url` printed
+        # https://x-access-token:<JWT>@host/owner/repo.git and the scan read clean,
+        # because no detector looks inside a URL: no NAME=, no Bearer, no provider prefix.
+        jwt = f"eyJ{pick(30)}.eyJ{pick(80)}.{pick(43)}"
+        bare, oauth, pw = pick(40), pick(20), typed_password()
+        self.write("u1",
+                   f"$ git remote get-url origin\nhttps://x-access-token:{jwt}@builder.invalid/o/r.git",
+                   f"origin\thttps://{bare}@github.com/o/r.git (fetch)",
+                   f"DATABASE_URL=postgres://app:{pw}@[::1]:5432/app",
+                   f"remote: https://oauth2:{oauth}@gitlab.com/o/r.git")
+        r = self.run_scan("--session-id", "u1")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("url    builder.invalid  u1.jsonl line 1", r.stdout)
+        self.assertIn("url    github.com  u1.jsonl line 2", r.stdout)
+        self.assertIn("url    [::1]  u1.jsonl line 3", r.stdout)
+        self.assertIn("url    gitlab.com  u1.jsonl line 4", r.stdout)
+        for value in (jwt, bare, oauth, pw):
+            self.assertNotIn(value[-6:], r.stdout)
+        # The next session holds that report as a tool result; it is not a new finding.
+        self.write("u2", r.stdout)
+        again = self.run_scan("--session-id", "u2")
+        self.assertEqual(again.returncode, 0, again.stdout)
+
+    def test_url_lookalikes_are_clean(self):
+        self.write("u3",
+                   "git@github.com:owner/repo.git",
+                   "ssh://git@github.com/owner/repo.git",
+                   "https://someone@host.test/path",
+                   "git clone https://x-access-token:${GH_TOKEN}@github.com/o/r.git",
+                   "https://user:<token>@host.test/x",
+                   "https://oauth2:***@gitlab.com/o/r.git",
+                   "postgres://postgres:postgres@localhost:5432/db",
+                   "redis://:password@localhost:6379/0",
+                   "https://www.npmjs.com/package/@scope/name",
+                   f"https://medium.test/@someone/post-{rand(20)}",
+                   f"https://host.test:8443/path?next=https://other.test/{rand(30)}",
+                   f"mailto:someone{rand(20)}@corp.test")
+        r = self.run_scan("--session-id", "u3")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("SECRET_SCAN_CLEAN", r.stdout)
+
     def test_password_label_in_an_image_is_not_text(self):
         # A PDF page saved beside the transcript as a JPEG: random bytes can spell "pw:".
         self.write("s13", "nothing here")

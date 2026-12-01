@@ -12,6 +12,8 @@ What it reports, never the value or any part of it:
   assign  NAME=value where NAME looks secret and value looks like a token
   bearer  an Authorization: Bearer header with a token-shaped value
   passwd  a password typed after a label (PW:, password:, Pwd=), even a short one
+  url     a credential in a URL's user part (https://user:token@host, https://token@host,
+          postgres://app:pw@host); the name shown is the host
   live    the value of a secret-named variable in this process's environment
           appears verbatim; this one is certain, rotate it
 
@@ -52,6 +54,13 @@ OWN_REPORT = re.compile(r"Bearer  [A-Za-z0-9._~+/=-]+ line \d")
 # for token_shaped. Only a standalone label: DB_PASSWORD belongs to ASSIGN, and ?pwd= in
 # a meeting link is a URL parameter.
 PASSWORD = re.compile(r"(?<![A-Za-z0-9_?&])(pw|pwd|passwd|password)[\"']?[ \t]*[=:][ \t]*[\"']?([^\s\"'\\,;)}\]`]+)", re.I)
+# A credential in a URL's user part, as `git remote get-url` prints it (2026-11-30: a JWT in
+# https://x-access-token:<jwt>@host read clean). Groups: user, password (absent when the
+# token is the whole user part), host. The user part stops at / ? # so a path holding @
+# (npm scopes, /@handle) is not read as one.
+URL_USERINFO = re.compile(
+    r"(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*://([^\s/?#@:\"'`<>\\]*)(?::([^\s/?#@\"'`<>\\]*))?"
+    r"@(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9._-]+)")
 # Client-side keys that are public by design (Supabase publishable and anon keys,
 # Turnstile site keys, NEXT_PUBLIC_/PUBLIC_ variables), and names that announce a test fixture.
 PUBLIC_NAME = re.compile(r"^(?:NEXT_|VITE_)?PUBLIC_|PUBLISHABLE|ANON_KEY$|SITE_KEY$|FAKE|DUMMY|EXAMPLE")
@@ -212,6 +221,11 @@ def scan(files: list[Path], main_file: Path) -> tuple[list[tuple[str, str, Path,
                 for m in PASSWORD.finditer(line) if text else ():
                     if password_shaped(m.group(2)):
                         add("passwd", m.group(1), path, n)
+                for m in URL_USERINFO.finditer(line):
+                    user, pw, host = m.groups()
+                    # A password after user: is held to the passwd rule, so text files only.
+                    if (password_shaped(pw) and text) if pw else token_shaped(user):
+                        add("url", host, path, n)
                 for name, value in live:
                     if value in line:
                         add("live", name, path, n)
@@ -242,7 +256,7 @@ def main() -> int:
     if not findings:
         print("SECRET_SCAN_CLEAN: no credential-shaped values found.")
         return 0
-    order = {"live": 0, "prefix": 1, "assign": 2, "passwd": 3, "bearer": 4}
+    order = {"live": 0, "prefix": 1, "assign": 2, "url": 3, "passwd": 4, "bearer": 5}
     print(f"SECRET_SCAN_FINDINGS: {len(findings)}. Values are never printed.")
     for kind, name, path, lines in sorted(findings, key=lambda f: (order[f[0]], f[1])):
         where = path.name if path == main_file else str(path.relative_to(main_file.with_suffix("")))
