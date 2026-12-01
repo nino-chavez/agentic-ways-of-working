@@ -256,19 +256,23 @@ class SecretScanTest(unittest.TestCase):
         # https://x-access-token:<JWT>@host/owner/repo.git and the scan read clean,
         # because no detector looks inside a URL: no NAME=, no Bearer, no provider prefix.
         jwt = f"eyJ{pick(30)}.eyJ{pick(80)}.{pick(43)}"
-        bare, oauth, pw = pick(40), pick(20), typed_password()
+        bare, oauth, pw, legacy = pick(40), pick(20), typed_password(), rand(40)
         self.write("u1",
                    f"$ git remote get-url origin\nhttps://x-access-token:{jwt}@builder.invalid/o/r.git",
                    f"origin\thttps://{bare}@github.com/o/r.git (fetch)",
                    f"DATABASE_URL=postgres://app:{pw}@[::1]:5432/app",
-                   f"remote: https://oauth2:{oauth}@gitlab.com/o/r.git")
+                   f"remote: https://oauth2:{oauth}@gitlab.com/o/r.git",
+                   # The token is the user and the password is filler (GitHub's documented form).
+                   f"https://{legacy}:x-oauth-basic@git.test/o/r.git",
+                   f"https://{legacy}:@git.test/o/r.git")
         r = self.run_scan("--session-id", "u1")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("url    builder.invalid  u1.jsonl line 1", r.stdout)
         self.assertIn("url    github.com  u1.jsonl line 2", r.stdout)
         self.assertIn("url    [::1]  u1.jsonl line 3", r.stdout)
         self.assertIn("url    gitlab.com  u1.jsonl line 4", r.stdout)
-        for value in (jwt, bare, oauth, pw):
+        self.assertIn("url    git.test  u1.jsonl line 5,6", r.stdout)
+        for value in (jwt, bare, oauth, pw, legacy):
             self.assertNotIn(value[-6:], r.stdout)
         # The next session holds that report as a tool result; it is not a new finding.
         self.write("u2", r.stdout)

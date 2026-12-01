@@ -223,8 +223,10 @@ def scan(files: list[Path], main_file: Path) -> tuple[list[tuple[str, str, Path,
                         add("passwd", m.group(1), path, n)
                 for m in URL_USERINFO.finditer(line):
                     user, pw, host = m.groups()
-                    # A password after user: is held to the passwd rule, so text files only.
-                    if (password_shaped(pw) and text) if pw else token_shaped(user):
+                    # Either part can be the credential: a token as the user with filler after it
+                    # (https://<token>:x-oauth-basic@github.com) is GitHub's documented form. A
+                    # password is held to the passwd rule, so text files only.
+                    if token_shaped(user) or (pw and text and password_shaped(pw)):
                         add("url", host, path, n)
                 for name, value in live:
                     if value in line:
