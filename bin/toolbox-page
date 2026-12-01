@@ -110,7 +110,8 @@ def body_after_frontmatter(text: str) -> str:
 
 
 def first_prose(text: str) -> str:
-    """The first paragraph that is prose: not a heading, image, badge, table or HTML."""
+    """The first paragraph that is prose: not a heading, image, badge, table, HTML,
+    quoted note or "**Key:** value" line."""
     para: list[str] = []
     fenced = False
     for raw in text.splitlines():
@@ -120,7 +121,10 @@ def first_prose(text: str) -> str:
             continue
         if fenced:
             continue
-        skip = (not line or line.startswith(("#", "![", "[![", "<", "|", "---", "@")))
+        # A quoted note and a "**Status:** value" line describe the file's state,
+        # not what it covers, so neither can be its description.
+        meta = line.startswith(">") or re.match(r"\*\*[^*]{1,30}:\*\*", line)
+        skip = (not line or meta or line.startswith(("#", "![", "[![", "<", "|", "---", "@")))
         if skip:
             if para:
                 break

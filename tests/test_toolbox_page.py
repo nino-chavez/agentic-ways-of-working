@@ -159,6 +159,20 @@ class Rules(Fixture):
                          ("design.md", "Design", "Bar is set by audience."))
 
 
+class DocRows(Fixture):
+    def test_a_quoted_note_is_not_the_description(self):
+        text = "# Secrets\n\n> **Owner split.** The short rule lives elsewhere.\n> More note.\n\nHow secrets are stored and named. Detail.\n"
+        self.assertEqual(tp.parse_doc(self.write("s.md", text))["desc"], "How secrets are stored and named.")
+
+    def test_status_lines_are_not_the_description(self):
+        text = "# Standard\n\n**Status:** Canonical  \n**Version:** 1.2  \n**Owner:** Someone\n\n## Decision\n\nGit is the source of truth. More.\n"
+        self.assertEqual(tp.parse_doc(self.write("c.md", text))["desc"], "Git is the source of truth.")
+
+    def test_a_sentence_that_opens_in_bold_is_still_prose(self):
+        text = "# Layout\n\n**Work must benefit both machines.** Rules go in their owner.\n"
+        self.assertEqual(tp.parse_doc(self.write("l.md", text))["desc"], "**Work must benefit both machines.** Rules go in their owner.")
+
+
 class Inventory(Fixture):
     def test_helper_description_comes_from_comment_or_docstring_without_its_name(self):
         self.write("bin/waitfor", "#!/bin/bash\n# waitfor — condition poller\necho hi\n", 0o755)
