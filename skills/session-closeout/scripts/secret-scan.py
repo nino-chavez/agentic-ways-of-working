@@ -13,7 +13,7 @@ What it reports, never the value or any part of it:
   bearer  an Authorization: Bearer header with a token-shaped value
   passwd  a password typed after a label (PW:, password:, Pwd=), even a short one
   url     a credential in a URL's user part (https://user:token@host, https://token@host,
-          postgres://app:pw@host); the name shown is the host
+          postgres://app:pw@host), a password even without a digit; the name shown is the host
   live    the value of a secret-named variable in this process's environment
           appears verbatim; this one is certain, rotate it
 
@@ -96,6 +96,37 @@ def password_shaped(value: str) -> bool:
     if len(value) < 8 or value[0] in "$<{%/~." or value.startswith(("op://", "http")) or "(" in value:
         return False
     return not PLACEHOLDER.search(value) and bool(re.search(r"[0-9]", value) and re.search(r"[A-Za-z]", value))
+
+
+# Words that fill a URL's password slot in docs and templates: [PASSWORD], postgres:postgres,
+# x-oauth-basic, projectref. A value made only of these, run together or not, is a placeholder.
+SLOT_WORDS = frozenset("""
+    your my the db database pg postgres postgresql mysql redis mongo user username name owner
+    pass passwd password passphrase pwd pw secret token key api access auth oauth basic x
+    project ref id admin root default guest app service role test dev local example here
+    insert enter some real actual new value""".split())
+
+
+def slot_word(word: str) -> bool:
+    """True when `word` is one or more SLOT_WORDS run together (projectref, mypassword)."""
+    ok = [True] + [False] * len(word)
+    for end in range(1, len(word) + 1):
+        ok[end] = any(ok[start] and word[start:end] in SLOT_WORDS for start in range(end))
+    return ok[-1]
+
+
+def url_password_shaped(value: str) -> bool:
+    """The password in a URL's user part. That slot holds nothing but a credential, so a value
+    with no digit counts too: a passphrase of words and punctuation read clean under
+    password_shaped. Placeholders stay out. (2026-12-01: a suspected digit-free password in three
+    Supabase URLs turned out to be Supabase's own [YOUR-PASSWORD] slot, which must stay clean.)"""
+    if password_shaped(value):
+        return True
+    if len(value) < 8 or value[0] in "$<{%/~." or "(" in value or PLACEHOLDER.search(value):
+        return False
+    if re.fullmatch(r"[A-Z0-9_]+", value):  # DB_PASSWORD, an unexpanded variable name
+        return False
+    return not all(slot_word(w) for w in re.findall(r"[a-z]+", value.lower()))
 
 
 def live_values() -> list[tuple[str, str]]:
@@ -226,7 +257,7 @@ def scan(files: list[Path], main_file: Path) -> tuple[list[tuple[str, str, Path,
                     # Either part can be the credential: a token as the user with filler after it
                     # (https://<token>:x-oauth-basic@github.com) is GitHub's documented form. A
                     # password is held to the passwd rule, so text files only.
-                    if token_shaped(user) or (pw and text and password_shaped(pw)):
+                    if token_shaped(user) or (pw and text and url_password_shaped(pw)):
                         add("url", host, path, n)
                 for name, value in live:
                     if value in line:

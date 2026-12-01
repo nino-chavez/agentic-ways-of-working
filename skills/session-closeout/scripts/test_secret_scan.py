@@ -279,6 +279,41 @@ class SecretScanTest(unittest.TestCase):
         again = self.run_scan("--session-id", "u2")
         self.assertEqual(again.returncode, 0, again.stdout)
 
+    def test_url_password_without_a_digit(self):
+        # A passphrase of letters and punctuation in a database URL read clean, because
+        # the password check required a digit (found 2026-12-01).
+        letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+        punct = f"{pick(5, letters)}.{pick(4, letters)}-{pick(5, letters)}"
+        plain = pick(15, letters)
+        ref = pick(20, "abcdefghijklmnopqrstuvwxyz")
+        self.write("u4",
+                   f"postgresql://postgres.{ref}:{punct}@aws-1-us-east-2.pooler.supabase.com:6543/postgres",
+                   f"redis://default:{plain}@cache.test:6379")
+        r = self.run_scan("--session-id", "u4")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("url    aws-1-us-east-2.pooler.supabase.com  u4.jsonl line 1", r.stdout)
+        self.assertIn("url    cache.test  u4.jsonl line 2", r.stdout)
+        for value in (punct, plain):
+            self.assertNotIn(value[-6:], r.stdout)
+
+    def test_url_password_placeholders_are_clean(self):
+        # The slot in docs and templates: no digit either, and never a credential. The first
+        # line is Supabase's own connection string; on 2026-12-01 its [YOUR-PASSWORD], pasted
+        # in three prompts, was taken for a real password until its hash was checked.
+        self.write("u5",
+                   "postgresql://postgres.[YOUR-PROJECT-REF]:[YOUR-PASSWORD]@aws-0-us-west-1.pooler.supabase.com:6543/postgres",
+                   "postgresql://postgres:[PASSWORD]@db.projectref.supabase.co:5432/postgres",
+                   "postgres://postgres.projectref:password@aws-0-us-east-1.pooler.supabase.com:6543/postgres",
+                   "postgresql://postgres:projectref@db.example-host.test:5432/postgres",
+                   "postgres://app:DB_PASSWORD@db.test:5432/app",
+                   "mysql://root:mypassword@localhost/db",
+                   "postgres://username:password@db.test/app",
+                   "postgres://owner:secretpassword@db.test/app",
+                   "git clone https://${GH_TOKEN}:x-oauth-basic@github.com/o/r.git")
+        r = self.run_scan("--session-id", "u5")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("SECRET_SCAN_CLEAN", r.stdout)
+
     def test_url_lookalikes_are_clean(self):
         self.write("u3",
                    "git@github.com:owner/repo.git",
