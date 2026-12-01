@@ -18,13 +18,18 @@ Two independent actions, different gates:
      from any linked worktree, when NOTHING INSIDE THAT BUILD DIR has been
      modified for ARTIFACT_IDLE_HOURS. Safe on dirty worktrees: build output is
      gitignored, so source edits are untouched (verified empirically —
-     uncommitted .rs edits survived exactly this).
+     uncommitted .rs edits survived exactly this). Found at the root by name,
+     and below it (to NESTED_BUILD_DIRS depth) only beside the manifest that
+     produces it — a Tauri app's src-tauri/target, a sub-package's
+     node_modules.
   2. remove worktree — `git worktree remove` when the branch has landed in the
      default branch (see landed(): ancestry of local or last-fetched origin, or
      content already present, as a squash merge leaves it) AND the tree is
      clean AND nothing under it has been modified
      for REMOVE_IDLE_DAYS. The branch itself is always preserved; only the
-     checkout goes.
+     checkout goes. A worktree with a populated submodule is HELD instead:
+     git refuses to remove it without --force, so it is named in the report
+     and the log rather than listed as removable and then silently kept.
 
 Idleness is measured DEEP, not from a directory's own st_mtime. A directory's
 mtime records entry changes in that directory alone, so a running cargo build
@@ -198,6 +203,8 @@ ARTIFACT_DIRS = (
     "dist",
     "build",
     ".venv",
+    ".build",         # SwiftPM
+
     # Xcode DerivedData redirected into the worktree (ios-app's build setup).
     # Measured 2026-09-07: 67 of ios-app's 170 worktrees carried it, 127 GB, of
     # which 98 GB across 22 trees was idle past the 48h gate — and the reaper
@@ -229,9 +236,37 @@ DERIVED_CACHE_MARKERS = frozenset((
     "CompilationCache.noindex",
     "Index.noindex",
 ))
-# Deliberately NOT here: __pycache__. It appears at every depth, and this reaper
-# only inspects the listed paths under the worktree root, so listing it would
-# imply coverage it lacks.
+# Deliberately NOT here: __pycache__. It appears at every depth and is tiny, and
+# neither list above or below would claim it honestly.
+
+# Build output BELOW the worktree root. Measured 2026-11-30: a sweep by hand
+# found 5.4 GB in six idle worktrees that `report` never listed, because the
+# names above are matched at the root only — a Tauri app's
+# `apps/shell/src-tauri/target` (3.6 GB over two worktrees), a site's
+# `<site>/node_modules`, an app's `<app>/node_modules` (two), and a SwiftPM
+# `packages/<pkg>/.build`.
+#
+# A nested dir is a candidate only beside the manifest that produces it (the
+# value: a path relative to the dir's PARENT). A root-level name needs no
+# manifest because the repo's own layout vouches for it; deep in a tree a
+# `node_modules` with no package.json beside it is not provably ours. `dist`
+# and `build` are left out for the same reason: no manifest names them.
+# Discovery only — every candidate still passes is_ignored() and the deep idle
+# check in plan(), exactly like a root-level one.
+NESTED_BUILD_DIRS = {
+    "target": "Cargo.toml",
+    "node_modules": "package.json",
+    ".next": "package.json",
+    ".nuxt": "package.json",
+    ".svelte-kit": "package.json",
+    ".turbo": "package.json",
+    ".build": "Package.swift",
+    ".venv": ".venv/pyvenv.cfg",
+}
+# Deepest candidate, counted in path segments from the worktree root:
+# apps/shell/src-tauri/target is 4. Bounds the walk, which runs per worktree
+# inside the hook's 15s budget.
+NESTED_MAX_DEPTH = 4
 
 # Overridable so a test can assert on the log without writing the real one.
 LOG_PATH = Path(
@@ -599,6 +634,71 @@ def derived_data_children(wt: str) -> tuple[str, ...]:
     return tuple(found)
 
 
+def nested_build_dirs(wt: str) -> tuple[tuple[str, ...], bool]:
+    """(worktree-relative build dirs below the root, cut_short).
+
+    A bounded walk: depth 2 to NESTED_MAX_DEPTH, never into a build dir, never
+    through a symlink, and never into a directory holding `.git` — that is
+    another repository (a submodule, a worktree nested inside this one, a
+    vendored clone) with its own owner and its own session locks. Codex nests
+    worktrees this way: ~/.codex/worktrees/<id>/<repo>/.worktrees/<branch>
+    sits inside the <repo> worktree, so walking into it would apply THIS
+    worktree's gates to a different one.
+
+    cut_short is True when the budget ran out mid-walk; the list is then a
+    prefix and the caller must treat the plan as truncated. Unreadable
+    directories are skipped, never guessed at.
+    """
+    found: list[str] = []
+    skip_descent = set(ARTIFACT_DIRS) | set(NESTED_BUILD_DIRS) | {".git", ARTIFACT_PARENT}
+    for dirpath, dirnames, _files in os.walk(wt):
+        if past_deadline():
+            return tuple(found), True
+        rel = os.path.relpath(dirpath, wt)
+        depth = 0 if rel == "." else rel.count(os.sep) + 1
+        if depth and os.path.lexists(os.path.join(dirpath, ".git")):
+            dirnames[:] = []
+            continue
+        descend = []
+        for name in sorted(dirnames):
+            child = os.path.join(dirpath, name)
+            if os.path.islink(child):
+                continue
+            child_rel = name if depth == 0 else os.path.join(rel, name)
+            marker = NESTED_BUILD_DIRS.get(name)
+            if marker and depth >= 1 and os.path.exists(os.path.join(dirpath, marker)):
+                found.append(child_rel)
+            if name in skip_descent:
+                continue
+            if depth + 1 < NESTED_MAX_DEPTH:
+                descend.append(name)
+        dirnames[:] = descend
+    return tuple(found), False
+
+
+def populated_submodule(wt: str) -> bool | None:
+    """True if git would refuse `worktree remove` here for a submodule.
+
+    Mirrors git's own test (validate_no_submodules in builtin/worktree.c): the
+    worktree's git dir has a `modules/` dir, or any gitlink in its index is
+    checked out. None when it cannot be read, which the caller treats as
+    "do not remove" like every other uncertainty in this file.
+    """
+    gitdir = git(["rev-parse", "--absolute-git-dir"], wt, timeout=5)
+    if gitdir is None:
+        return None
+    if os.path.isdir(os.path.join(gitdir, "modules")):
+        return True
+    staged = git(["ls-files", "--stage"], wt, timeout=10)
+    if staged is None:
+        return None
+    for line in staged.splitlines():
+        meta, _, path = line.partition("\t")
+        if meta.startswith("160000 ") and os.path.lexists(os.path.join(wt, path, ".git")):
+            return True
+    return False
+
+
 def is_ignored(wt: str, name: str) -> bool:
     """True only if git itself considers this path ignored."""
     return git_ok(["check-ignore", "-q", name], wt, timeout=5)
@@ -760,8 +860,8 @@ def cmd_closeout(payload: dict) -> None:
 
 def plan(
     cwd: str, cd: str, wts: list[dict]
-) -> tuple[list[tuple[str, str]], list[tuple[str, str]], bool]:
-    """Compute (artifact_targets, removable_worktrees, truncated) without mutating.
+) -> tuple[list[tuple[str, str]], list[tuple[str, str]], bool, list[tuple[str, str]]]:
+    """Compute (artifact_targets, removable_worktrees, truncated, held) without mutating.
 
     artifact_targets  : [(worktree_path, artifact_abs_path)]
     removable_worktrees: [(worktree_path, branch)]
@@ -769,6 +869,9 @@ def plan(
                         repo. Callers must not read an empty list as "nothing to
                         do" — that is how a repo gets stamped as reaped having
                         looked at four of its fifty-two worktrees.
+    held              : [(worktree_path, branch)] landed, clean and idle, but
+                        with a populated submodule, which `git worktree remove`
+                        refuses. Reported so a person can decide; never removed.
 
     There is NO resume state: this restarts at the head of `git worktree list`
     every run, so truncation always re-walks the same prefix. A previous commit
@@ -779,6 +882,7 @@ def plan(
     """
     artifacts: list[tuple[str, str]] = []
     removable: list[tuple[str, str]] = []
+    held: list[tuple[str, str]] = []
     truncated = False
 
     live = live_session_dirs(cd)
@@ -809,7 +913,11 @@ def plan(
         # reclaimable total. The reap path tolerated the duplicate (the second
         # pass finds it already gone), but the log is the only record this hook
         # leaves, so a wrong number there is the worse failure.
-        for name in dict.fromkeys(ARTIFACT_DIRS + derived_data_children(path)):
+        nested, cut = nested_build_dirs(path)
+        if cut:
+            truncated = True
+            break
+        for name in dict.fromkeys(ARTIFACT_DIRS + derived_data_children(path) + nested):
             target = os.path.join(path, name)
             if not os.path.isdir(target):
                 continue
@@ -863,9 +971,19 @@ def plan(
         # cited it back as evidence for a defect that does not exist.)
         if recently_touched(path, REMOVE_IDLE_DAYS * 24, prune=ARTIFACT_DIRS):
             continue
+        # Last, because only an otherwise-removable worktree needs the answer.
+        # git refuses these without --force, and --force would also skip the
+        # clean check this file relies on, so they are held and named instead of
+        # listed as removable and then silently failing to go.
+        sub = populated_submodule(path)
+        if sub is None:
+            continue
+        if sub:
+            held.append((path, branch))
+            continue
         removable.append((path, branch))
 
-    return artifacts, removable, truncated
+    return artifacts, removable, truncated, held
 
 
 def cmd_reap(payload: dict, now: bool = False) -> None:
@@ -909,13 +1027,22 @@ def cmd_reap(payload: dict, now: bool = False) -> None:
         sys.exit(0)
 
     try:
-        artifacts, removable, truncated = plan(cwd, cd, wts)
+        artifacts, removable, truncated, held = plan(cwd, cd, wts)
     except Exception as exc:
         # Stamping happens only after work completes, so a failure here retries
         # on the next session end instead of suppressing the repo for six hours.
         log(f"repo={cwd} plan failed: {exc.__class__.__name__}: {exc}")
         sys.exit(0)
+    # Held worktrees are the one outcome a person has to act on, so they are
+    # logged even on a pass that otherwise has nothing to say.
+    held_note = (
+        f" held={len(held)} (populated submodule; git refuses removal: "
+        + ", ".join(os.path.basename(p) for p, _ in held) + ")"
+        if held else ""
+    )
     if not artifacts and not removable:
+        if held:
+            log(f"repo={cwd} {'reap-now ' if now else ''}artifacts=0 worktrees_removed=0{held_note}")
         # Nothing to do, whether or not the budget ran out. plan() has no resume
         # state, so a truncated run that found nothing will find nothing again
         # next turn from an identical starting point — declining to stamp there
@@ -1034,7 +1161,7 @@ def cmd_reap(payload: dict, now: bool = False) -> None:
         f"repo={cwd} {'reap-now ' if now else ''}"
         f"artifacts={n_art} worktrees_removed={n_wt} "
         f"freed{'>=' if unmeasured else '='}{freed_kb // 1024}MB "
-        f"elapsed={time.time() - _STARTED_AT:.1f}s"
+        f"elapsed={time.time() - _STARTED_AT:.1f}s{held_note}"
         + (
             f" TRUNCATED at {DEADLINE_SECONDS}s budget"
             + (", not stamped (progress made, retry next session)" if progressed
@@ -1063,7 +1190,7 @@ def cmd_report(payload: dict) -> None:
     if wts is None:
         print("could not enumerate worktrees (`git worktree list` failed):", cwd)
         sys.exit(1)
-    artifacts, removable, _ = plan(cwd, cd, wts)
+    artifacts, removable, _, held = plan(cwd, cd, wts)
 
     print(f"repo: {cwd}")
     print(
@@ -1088,6 +1215,13 @@ def cmd_report(payload: dict) -> None:
         print(f"  {os.path.basename(path)}  [{branch}]")
     if not removable:
         print("  (none)")
+    if held:
+        print()
+        print(f"worktrees held: landed+clean+idle, but git refuses removal ({len(held)}):")
+        for path, branch in held:
+            print(f"  {os.path.basename(path)}  [{branch}]  populated submodule")
+        print("  To remove one: confirm its submodules hold no local-only commits,")
+        print("  then `git worktree remove --force <path>`.")
     sys.exit(0)
 
 
