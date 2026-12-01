@@ -369,6 +369,175 @@ class NestedArtifactTests(_RepoFixture):
         self.assertNotIn("artifacts=", line)
 
 
+def run_report(root: Path) -> str:
+    """`report` against a fixture repo; return what it printed."""
+    return subprocess.run(
+        [sys.executable, str(SCRIPT), "report", str(root)],
+        cwd=root,
+        check=True,
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        timeout=CHILD_TIMEOUT_SECONDS,
+    ).stdout
+
+
+class NestedBuildDirTests(_RepoFixture):
+    """Build output below the worktree root. Measured 2026-11-30: a sweep by hand
+    found 5.4 GB the reaper never looked at, all of it below the root: a Tauri
+    app's `apps/shell/src-tauri/target` (3.6 GB over two worktrees), a site's
+    `<site>/node_modules`, an app's `<app>/node_modules`, and a SwiftPM
+    `packages/<pkg>/.build`. A nested dir is a candidate only beside the
+    manifest that produces it, and then goes through the same gates."""
+
+    def nested_worktree(self, builds: dict[str, str | None], ignore: str) -> tuple[Path, list[Path]]:
+        """`builds` maps a worktree-relative build dir to the manifest that sits
+        beside it (None for no manifest)."""
+        self.ignore(ignore)
+        worktree = self.add_worktree("nested")
+        # Unmerged work, so the removal path never takes the whole worktree and
+        # every assertion below is about the build-dir gate alone.
+        (worktree / "task.txt").write_text("wip\n", encoding="utf-8")
+        self.git("add", "task.txt", cwd=worktree)
+        self.git("commit", "-m", "wip", cwd=worktree)
+        made = []
+        for rel, manifest in builds.items():
+            build = worktree / rel
+            build.mkdir(parents=True)
+            (build / "blob.bin").write_bytes(b"x" * 10_000)
+            if manifest:
+                (build.parent / manifest).write_text("", encoding="utf-8")
+            made.append(build)
+        backdate(worktree)
+        return worktree, made
+
+    def test_idle_tauri_target_beside_its_cargo_toml_is_reaped(self) -> None:
+        worktree, (target,) = self.nested_worktree(
+            {"apps/shell/src-tauri/target": "Cargo.toml"}, "target/"
+        )
+
+        line = self.reap(idle_hours="48")
+
+        self.assertFalse(target.exists(), "idle nested target/ beside Cargo.toml should be gone")
+        self.assertTrue((target.parent / "Cargo.toml").exists(), "the manifest is source, never ours")
+        self.assertIn("artifacts=1", line)
+
+    def test_nested_node_modules_and_swiftpm_build_are_reaped(self) -> None:
+        worktree, builds = self.nested_worktree(
+            {
+                "site/node_modules": "package.json",
+                "packages/ink-core/.build": "Package.swift",
+            },
+            "node_modules/\n.build/",
+        )
+
+        line = self.reap(idle_hours="48")
+
+        for build in builds:
+            self.assertFalse(build.exists(), f"{build} should be gone")
+        self.assertIn("artifacts=2", line)
+
+    def test_nested_dir_without_its_manifest_is_kept(self) -> None:
+        _, (build,) = self.nested_worktree({"tools/node_modules": None}, "node_modules/")
+
+        line = self.reap(idle_hours="48")
+
+        self.assertTrue(build.exists(), "no package.json beside it, so not provably build output")
+        self.assertNotIn("artifacts=", line)
+
+    def test_nested_dir_inside_another_repository_is_kept(self) -> None:
+        """A dir holding `.git` is another repository (submodule, nested worktree,
+        vendored clone) with its own owner and its own gates."""
+        worktree, (build,) = self.nested_worktree(
+            {"vendor/lib/node_modules": "package.json"}, "node_modules/"
+        )
+        (worktree / "vendor" / "lib" / ".git").write_text("gitdir: elsewhere\n", encoding="utf-8")
+        backdate(worktree / "vendor")
+
+        line = self.reap(idle_hours="48")
+
+        self.assertTrue(build.exists(), "the walk must not enter another repository")
+        self.assertNotIn("artifacts=", line)
+
+    def test_nested_dir_past_the_depth_limit_is_kept(self) -> None:
+        _, (build,) = self.nested_worktree({"a/b/c/d/node_modules": "package.json"}, "node_modules/")
+
+        line = self.reap(idle_hours="48")
+
+        self.assertTrue(build.exists(), "depth 5 is past the bounded search")
+        self.assertNotIn("artifacts=", line)
+
+    def test_nested_dir_git_does_not_ignore_is_kept(self) -> None:
+        _, (build,) = self.nested_worktree({"apps/web/node_modules": "package.json"}, "dist/")
+
+        line = self.reap(idle_hours="48")
+
+        self.assertTrue(build.exists(), "an un-ignored dir is never build output to us")
+        self.assertNotIn("artifacts=", line)
+
+    def test_report_lists_the_nested_path(self) -> None:
+        self.nested_worktree({"apps/shell/src-tauri/target": "Cargo.toml"}, "target/")
+
+        out = run_report(self.root)
+
+        self.assertIn("artifact dirs to delete (1):", out)
+        self.assertIn("nested/apps/shell/src-tauri/target", out)
+
+
+class SubmoduleWorktreeTests(_RepoFixture):
+    """git refuses `worktree remove` on a worktree with a populated submodule:
+    "working trees containing submodules cannot be moved or removed". Measured
+    2026-11-30 in a dotfiles repo: `report` listed a landed, clean, idle worktree as
+    removable, and `reap-now` removed nothing and logged nothing. Such a worktree
+    is held and named, never listed as removable."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        sub = Path(self.temporary.name) / "sub"
+        self.git("init", "--initial-branch=main", str(sub))
+        self.git(
+            "-c", "user.name=Worktree Test", "-c", "user.email=worktree@example.invalid",
+            "commit", "--allow-empty", "-m", "sub base", cwd=sub,
+        )
+        self.git("-c", "protocol.file.allow=always", "submodule", "add", str(sub), "vendor/sub", cwd=self.root)
+        self.git("commit", "-m", "add submodule", cwd=self.root)
+
+    def landed_worktree(self, populate: bool) -> Path:
+        worktree = self.add_worktree("with-sub")
+        if populate:
+            self.git("-c", "protocol.file.allow=always", "submodule", "update", "--init", cwd=worktree)
+        backdate(worktree)
+        return worktree
+
+    def test_report_holds_a_worktree_with_a_populated_submodule(self) -> None:
+        self.landed_worktree(populate=True)
+
+        out = run_report(self.root)
+
+        self.assertIn("worktrees to remove (landed+clean+idle) (0):", out)
+        self.assertIn("worktrees held", out)
+        self.assertIn("with-sub", out.split("worktrees held", 1)[1])
+
+    def test_reap_now_keeps_it_and_logs_the_hold(self) -> None:
+        worktree = self.landed_worktree(populate=True)
+
+        line = self.reap(mode="reap-now", extra_env={"WORKTREE_REAPER_REMOVE_IDLE_DAYS": "1"})
+
+        self.assertTrue(worktree.exists())
+        self.assertIn("held=1", line)
+        self.assertIn("with-sub", line)
+
+    def test_unpopulated_submodule_does_not_hold_removal(self) -> None:
+        """Control: git removes a worktree whose submodule was never checked out,
+        so the hold must not fire on the gitlink alone."""
+        worktree = self.landed_worktree(populate=False)
+
+        line = self.reap(mode="reap-now", extra_env={"WORKTREE_REAPER_REMOVE_IDLE_DAYS": "1"})
+
+        self.assertFalse(worktree.exists())
+        self.assertIn("worktrees_removed=1", line)
+
+
 class ReapNowTests(_RepoFixture):
     """`reap-now` is the hand-run reap: no throttle, no deadline, same gates."""
 
