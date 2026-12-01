@@ -105,13 +105,15 @@ SLOT_WORDS = frozenset("""
     pass passwd password passphrase pwd pw secret token key api access auth oauth basic x
     project ref id admin root default guest app service role test dev local example here
     insert enter some real actual new value""".split())
+SLOT_MAX = max(map(len, SLOT_WORDS))
 
 
 def slot_word(word: str) -> bool:
-    """True when `word` is one or more SLOT_WORDS run together (projectref, mypassword)."""
+    """True when `word` is one or more SLOT_WORDS run together (projectref, mypassword).
+    Each step looks back at most SLOT_MAX letters, so a long run of letters stays linear."""
     ok = [True] + [False] * len(word)
     for end in range(1, len(word) + 1):
-        ok[end] = any(ok[start] and word[start:end] in SLOT_WORDS for start in range(end))
+        ok[end] = any(ok[start] and word[start:end] in SLOT_WORDS for start in range(max(0, end - SLOT_MAX), end))
     return ok[-1]
 
 
