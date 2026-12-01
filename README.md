@@ -179,7 +179,7 @@ seen https://youtu.be/AbCdEfGhIjK
 [`bin/toolbox-page`](bin/toolbox-page) builds one page a person can read from an agent setup: the rules, and every helper, slash command, skill and hook, each with its one-line description. An agent can read a long inventory; a person needs a page to search. It reads names, descriptions and headings from the files themselves, so the page is rebuilt, never kept by hand. It never reads a setting's value or a hook's command line, and the page loads nothing from the network. Give it your own "which tool for which job" notes with `--routing` and they become the first section. [`docs/toolbox.md`](docs/toolbox.md) is the page for this repository, and a test fails when it falls behind the files.
 
 ```bash
-toolbox-page -o ~/toolbox.html
+toolbox-page -o toolbox.html
 ```
 
 ## In practice

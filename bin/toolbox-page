@@ -422,11 +422,14 @@ def build(args) -> dict:
         row["events"] = events.get(row["name"], [])
 
     routing = {"intro": [], "groups": [], "raw": ""}
+    raws: list[str] = []
     for path in args.routing or []:
         part = parse_routing(Path(path).expanduser())
         routing["intro"] += part["intro"]
         routing["groups"] += part["groups"]
-        routing["raw"] += part["raw"]
+        if part["raw"].strip():
+            raws.append(part["raw"].strip("\n"))
+    routing["raw"] = "\n\n".join(raws)
 
     rules: list[dict] = []
     for path in args.rules or []:

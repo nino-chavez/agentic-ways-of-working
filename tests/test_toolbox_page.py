@@ -262,6 +262,15 @@ class Page(Fixture):
         self.assertIn("1 helpers", err)
         self.assertEqual([p.name for p in target.parent.iterdir()], ["toolbox.md"])
 
+    def test_two_routing_files_stay_two_blocks_in_markdown(self):
+        one = self.write("one.md", "**First**\n\n| Job | Use |\n|---|---|\n| a | `x` |")
+        two = self.write("two.md", "**Second**\n\n| Job | Use |\n|---|---|\n| b | `y` |\n")
+        code, out, _ = self.run_cli("--routing", one, "--routing", two, "--format", "md")
+        self.assertIn("| a | `x` |\n\n**Second**\n", out)
+        html_page = self.run_cli("--routing", one, "--routing", two)[1]
+        self.assertIn("job-first", html_page)
+        self.assertIn("job-second", html_page)
+
     def test_a_missing_source_is_skipped(self):
         code, out, _ = self.run_cli("--routing", self.root / "nope.md", "--rules", self.root / "nope2.md",
                                     "--helpers", self.root / "nowhere", "--format", "md")
