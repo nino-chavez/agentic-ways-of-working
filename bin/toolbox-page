@@ -1,0 +1,811 @@
+#!/usr/bin/env python3
+# toolbox-page — one page a person can read: your rules, and every helper, command, skill and hook you have, grouped by job
+"""toolbox-page: build one page of the rules and tools in an agent setup.
+
+An agent setup collects rules files, skills, slash commands, hooks and shell
+helpers faster than anyone can remember them. An agent can read a long
+inventory. A person needs one page that can be searched. This writes that page
+from the files themselves, so it never has to be kept by hand.
+
+  toolbox-page -o toolbox.html                     your installed setup, as a page
+  toolbox-page --format md -o docs/toolbox.md      the same, as Markdown (for a repo host)
+  toolbox-page --routing routing.md --rules working-style.md -o toolbox.html
+
+Sources (each flag may repeat; a missing path is skipped, not an error):
+
+  --routing FILE   hand-written "which tool for which job" notes. A line that is
+                   only **Bold text** starts a job group; the tables, lists,
+                   paragraphs and fenced blocks under it belong to that group.
+  --rules FILE     a rules file. Every "## " heading becomes one rule, shown
+                   with the first sentence under it.
+  --docs FILE      a longer reference file, shown as one row: title, first sentence.
+  --skills DIR     a folder of skills (<name>/SKILL.md with a description).
+  --commands DIR   a folder of slash commands (<name>.md).
+  --hooks DIR      a folder of hook scripts.
+  --helpers DIR    a folder of executable helpers.
+  --repos DIR      a folder of tool repositories (<name>/README.md).
+  --settings FILE  a Claude Code settings.json; used only to show which event
+                   each hook is registered for.
+
+With no --skills, --commands, --hooks or --helpers flag, it reads the usual
+places: ~/.claude/skills, ~/.claude/commands, ~/.claude/hooks, ~/.local/bin and
+~/.claude/settings.json.
+
+It reads names, descriptions and headings only. It never reads the value of a
+setting, an environment variable or a hook's command line. It sends nothing
+anywhere, and the HTML page loads nothing from the network.
+
+Run the tests: python3 -m unittest tests/test_toolbox_page.py
+"""
+from __future__ import annotations
+
+import argparse
+import datetime
+import html
+import json
+import os
+import re
+import socket
+import sys
+from pathlib import Path
+
+GIST_LIMIT = 240
+DESC_LIMIT = 260
+
+
+# ---------------------------------------------------------------- reading
+
+def read(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return ""
+
+
+def clip(text: str, limit: int) -> str:
+    text = " ".join(text.split())
+    if len(text) <= limit:
+        return text
+    cut = text[:limit].rsplit(" ", 1)[0]
+    return cut.rstrip(",;:—-") + "…"
+
+
+def first_sentence(text: str, limit: int = GIST_LIMIT) -> str:
+    text = " ".join(text.split())
+    m = re.search(r"(?<=[.!?])\s+(?=[A-Z`\"*\[])", text)
+    return clip(text[: m.start()] if m else text, limit)
+
+
+def frontmatter(text: str) -> dict:
+    lines = text.splitlines()
+    out: dict = {}
+    if not lines or lines[0].strip() != "---":
+        return out
+    i = 1
+    while i < len(lines) and lines[i].strip() != "---":
+        line = lines[i]
+        key, sep, value = line.partition(":")
+        if sep and not line.startswith((" ", "\t")) and key.strip():
+            value = value.strip()
+            if value in (">", ">-", ">+", "|", "|-", "|+", ""):
+                block = []
+                while i + 1 < len(lines) and lines[i + 1].startswith((" ", "\t")):
+                    i += 1
+                    block.append(lines[i].strip())
+                value = " ".join(b for b in block if b) or value
+                if value in (">", ">-", ">+", "|", "|-", "|+"):
+                    value = ""
+            out[key.strip()] = value.strip("\"'")
+        i += 1
+    return out
+
+
+def body_after_frontmatter(text: str) -> str:
+    lines = text.splitlines()
+    if lines and lines[0].strip() == "---":
+        for i, line in enumerate(lines[1:], 1):
+            if line.strip() == "---":
+                return "\n".join(lines[i + 1:])
+    return text
+
+
+def first_prose(text: str) -> str:
+    """The first paragraph that is prose: not a heading, image, badge, table or HTML."""
+    para: list[str] = []
+    fenced = False
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith("```"):
+            fenced = not fenced
+            continue
+        if fenced:
+            continue
+        skip = (not line or line.startswith(("#", "![", "[![", "<", "|", "---", "@")))
+        if skip:
+            if para:
+                break
+            continue
+        para.append(line)
+    return " ".join(para)
+
+
+def script_description(path: Path, name: str) -> str:
+    """The first comment line or docstring line of a script, without its own name."""
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(6000)
+    except OSError:
+        return ""
+    if b"\0" in head:
+        return ""
+    try:
+        text = head.decode("utf-8")
+    except UnicodeDecodeError:
+        return ""
+    found = ""
+    for line in text.splitlines()[:60]:
+        s = line.strip()
+        if not s or s.startswith("#!") or re.match(r"#\s*-\*-", s) or s.startswith("# shellcheck"):
+            continue
+        if s.startswith("#"):
+            found = s.lstrip("#").strip()
+            if found:
+                break
+            continue
+        m = re.match(r"[rRuU]?(\"\"\"|''')(.*)", s)
+        if m:
+            found = m.group(2).split(m.group(1))[0].strip()
+            if found:
+                break
+            continue
+        if s.startswith(("from __future__", "set -", "import ", "use strict", "'use strict'")):
+            continue
+        break
+    stem = re.escape(Path(name).stem)
+    found = re.sub(rf"^`?{stem}(\.\w+)?`?\s*(—|–|-|:)\s*", "", found)
+    return clip(found[:1].upper() + found[1:], DESC_LIMIT)
+
+
+def is_test_file(name: str) -> bool:
+    return bool(re.search(r"(^test_|\.test\.|_test\.)", name)) or name.startswith((".", "_"))
+
+
+def scan_skills(folder: Path) -> list[dict]:
+    rows = []
+    if not folder.is_dir():
+        return rows
+    for child in sorted(folder.iterdir(), key=lambda p: p.name.lower()):
+        text = read(child / "SKILL.md") if child.is_dir() else ""
+        if not text:
+            continue
+        fm = frontmatter(text)
+        desc = fm.get("description") or first_prose(body_after_frontmatter(text))
+        rows.append({"name": fm.get("name") or child.name, "desc": clip(desc, DESC_LIMIT)})
+    return rows
+
+
+def scan_commands(folder: Path) -> list[dict]:
+    rows = []
+    if not folder.is_dir():
+        return rows
+    for child in sorted(folder.glob("*.md"), key=lambda p: p.name.lower()):
+        text = read(child)
+        desc = frontmatter(text).get("description") or first_prose(body_after_frontmatter(text))
+        rows.append({"name": "/" + child.stem, "desc": clip(desc, DESC_LIMIT)})
+    return rows
+
+
+def hook_events(settings: Path | None) -> dict:
+    """hook file name -> the events it is registered for. Reads names only."""
+    out: dict = {}
+    if not settings:
+        return out
+    try:
+        data = json.loads(read(settings) or "{}")
+    except ValueError:
+        return out
+    hooks = data.get("hooks") if isinstance(data, dict) else None
+    if not isinstance(hooks, dict):
+        return out
+    for event, groups in hooks.items():
+        for group in groups if isinstance(groups, list) else []:
+            if not isinstance(group, dict):
+                continue
+            matcher = group.get("matcher")
+            label = str(event)
+            if isinstance(matcher, str) and matcher:
+                label += f"({clip(matcher, 36)})"
+            for hook in group.get("hooks") or []:
+                command = hook.get("command") if isinstance(hook, dict) else None
+                if not isinstance(command, str):
+                    continue
+                for name in set(re.findall(r"[\w.-]+\.(?:py|sh|mjs|js|ts)\b", command)):
+                    out.setdefault(name, [])
+                    if label not in out[name]:
+                        out[name].append(label)
+    return out
+
+
+def scan_scripts(folder: Path, need_exec: bool) -> list[dict]:
+    rows = []
+    if not folder.is_dir():
+        return rows
+    for child in sorted(folder.iterdir(), key=lambda p: p.name.lower()):
+        if not child.is_file() or is_test_file(child.name):
+            continue
+        if need_exec and not os.access(child, os.X_OK):
+            continue
+        if not need_exec and child.suffix not in (".py", ".sh", ".mjs", ".js", ".ts", ""):
+            continue
+        try:
+            with child.open("rb") as fh:
+                if b"\0" in fh.read(2000):
+                    continue
+        except OSError:
+            continue
+        rows.append({"name": child.name, "desc": script_description(child, child.name)})
+    return rows
+
+
+def scan_repos(folder: Path) -> list[dict]:
+    rows = []
+    if not folder.is_dir():
+        return rows
+    for child in sorted(folder.iterdir(), key=lambda p: p.name.lower()):
+        if not child.is_dir() or child.name.startswith("."):
+            continue
+        desc = first_prose(re.sub(r"<[^>]*>", "", read(child / "README.md")))
+        rows.append({"name": child.name, "desc": clip(desc, DESC_LIMIT)})
+    return rows
+
+
+def parse_rules(path: Path) -> list[dict]:
+    """One row per '## ' heading: its title, first sentence, and '### ' headings."""
+    rules: list[dict] = []
+    current = None
+    para: list[str] = []
+    fenced = False
+
+    def close_para():
+        nonlocal para
+        if current is not None and para and not current["gist"]:
+            current["gist"] = first_sentence(" ".join(para))
+        para = []
+
+    for raw in read(path).splitlines():
+        line = raw.rstrip()
+        if line.strip().startswith("```"):
+            fenced = not fenced
+            close_para()
+            continue
+        if fenced:
+            continue
+        if line.startswith("## "):
+            close_para()
+            current = {"title": line[3:].strip(), "gist": "", "subs": [], "source": path.name}
+            rules.append(current)
+        elif line.startswith("### "):
+            close_para()
+            if current is not None:
+                current["subs"].append(line[4:].strip())
+        elif current is None:
+            continue
+        elif not line.strip() or line.lstrip().startswith(("|", "#", "@")):
+            close_para()
+        elif current["subs"] and current["gist"]:
+            continue
+        else:
+            para.append(re.sub(r"^\s*(?:[-*]|\d+\.)\s+", "", line))
+    close_para()
+    return rules
+
+
+def parse_doc(path: Path) -> dict | None:
+    text = read(path)
+    if not text:
+        return None
+    body = body_after_frontmatter(text)
+    m = re.search(r"^#\s+(.+)$", body, re.M)
+    title = m.group(1).strip() if m else path.name
+    after = body[m.end():] if m else body
+    return {"name": path.name, "title": title, "desc": first_sentence(first_prose(after))}
+
+
+def split_row(line: str) -> list[str]:
+    line = line.strip()
+    if line.startswith("|"):
+        line = line[1:]
+    if line.endswith("|") and not line.endswith("\\|"):
+        line = line[:-1]
+    cells = re.split(r"(?<!\\)\|", line)
+    return [c.strip().replace("\\|", "|") for c in cells]
+
+
+def parse_blocks(lines: list[str]) -> list[dict]:
+    blocks: list[dict] = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        s = line.strip()
+        if not s:
+            i += 1
+        elif s.startswith("```"):
+            body = []
+            i += 1
+            while i < len(lines) and not lines[i].strip().startswith("```"):
+                body.append(lines[i])
+                i += 1
+            i += 1
+            blocks.append({"kind": "code", "text": "\n".join(body)})
+        elif s.startswith("|"):
+            rows = []
+            while i < len(lines) and lines[i].strip().startswith("|"):
+                rows.append(split_row(lines[i]))
+                i += 1
+            def is_rule(row):
+                return all(re.fullmatch(r":?-{2,}:?", c or "--") for c in row)
+            # A header exists only when a rule line follows it. A blank line inside a
+            # table leaves rows with no header; they continue the table above.
+            headed = len(rows) > 1 and is_rule(rows[1])
+            data = [r for r in (rows[2:] if headed else rows) if not is_rule(r)]
+            last = blocks[-1] if blocks else None
+            if not headed and last and last["kind"] == "table":
+                last["rows"] += data
+            else:
+                blocks.append({"kind": "table", "head": rows[0] if headed else [], "rows": data})
+        elif re.match(r"(?:[-*]|\d+\.)\s+", s):
+            items: list[str] = []
+            while i < len(lines) and lines[i].strip():
+                cur = lines[i]
+                m = re.match(r"\s*(?:[-*]|\d+\.)\s+(.*)", cur)
+                if m and not cur.startswith("   "):
+                    items.append(m.group(1))
+                elif items:
+                    items[-1] += " " + cur.strip()
+                i += 1
+            blocks.append({"kind": "list", "items": items})
+        else:
+            para = []
+            while i < len(lines) and lines[i].strip() and not lines[i].strip().startswith(("|", "```")):
+                para.append(lines[i].strip())
+                i += 1
+            blocks.append({"kind": "para", "text": " ".join(para)})
+    return blocks
+
+
+def parse_routing(path: Path) -> dict:
+    """Split routing notes into an introduction and job groups."""
+    lines = read(path).splitlines()
+    intro: list[str] = []
+    groups: list[dict] = []
+    current = None
+    fenced = False
+    for line in lines:
+        if line.strip().startswith("```"):
+            fenced = not fenced
+        m = None if fenced else re.fullmatch(r"\*\*(.+?)\*\*", line.strip())
+        if m:
+            current = {"title": m.group(1).strip(), "lines": []}
+            groups.append(current)
+        elif current is None:
+            if not line.startswith("#"):
+                intro.append(line)
+        else:
+            current["lines"].append(line)
+    for group in groups:
+        group["blocks"] = parse_blocks(group.pop("lines"))
+    return {"intro": parse_blocks(intro), "groups": groups, "raw": "\n".join(lines)}
+
+
+# ---------------------------------------------------------------- model
+
+def build(args) -> dict:
+    explicit = any([args.skills, args.commands, args.hooks, args.helpers])
+    home = Path.home()
+    skills = args.skills or ([] if explicit else [home / ".claude/skills"])
+    commands = args.commands or ([] if explicit else [home / ".claude/commands"])
+    hooks = args.hooks or ([] if explicit else [home / ".claude/hooks"])
+    helpers = args.helpers or ([] if explicit else [home / ".local/bin"])
+    settings = args.settings or (None if explicit else home / ".claude/settings.json")
+
+    def merged(folders, scan):
+        seen: dict = {}
+        for folder in folders:
+            for row in scan(Path(folder).expanduser()):
+                seen.setdefault(row["name"], row)
+        return sorted(seen.values(), key=lambda r: r["name"].lower().lstrip("/"))
+
+    settings = Path(settings).expanduser() if settings else None
+    events = hook_events(settings)
+    hook_rows = merged(hooks, lambda f: scan_scripts(f, need_exec=False))
+    for row in hook_rows:
+        row["events"] = events.get(row["name"], [])
+
+    routing = {"intro": [], "groups": [], "raw": ""}
+    raws: list[str] = []
+    for path in args.routing or []:
+        part = parse_routing(Path(path).expanduser())
+        routing["intro"] += part["intro"]
+        routing["groups"] += part["groups"]
+        if part["raw"].strip():
+            raws.append(part["raw"].strip("\n"))
+    routing["raw"] = "\n\n".join(raws)
+
+    rules: list[dict] = []
+    for path in args.rules or []:
+        rules += parse_rules(Path(path).expanduser())
+    docs = [d for d in (parse_doc(Path(p).expanduser()) for p in args.docs or []) if d]
+    docs.sort(key=lambda d: d["name"].lower())
+
+    return {
+        "title": args.title,
+        "routing": routing,
+        "rules": rules,
+        "docs": docs,
+        "helpers": merged(helpers, lambda f: scan_scripts(f, need_exec=True)),
+        "commands": merged(commands, scan_commands),
+        "skills": merged(skills, scan_skills),
+        "hooks": hook_rows,
+        "has_events": bool(settings and settings.is_file()),
+        "repos": merged(args.repos or [], scan_repos),
+    }
+
+
+SECTIONS = [
+    ("helpers", "Helpers", "Commands you or an agent run in a shell."),
+    ("commands", "Slash commands", "Typed in an agent session as /name."),
+    ("skills", "Skills", "Instructions an agent loads when a task matches."),
+    ("hooks", "Hooks", "Scripts the agent app runs by itself, at an event such as a tool call."),
+    ("repos", "Tool repositories", "Larger tools that live in their own repository."),
+]
+
+
+# ---------------------------------------------------------------- markdown
+
+def md_cell(text: str) -> str:
+    return " ".join(str(text).split()).replace("|", "\\|")
+
+
+def render_md(model: dict) -> str:
+    out = [f"# {model['title']}", ""]
+    out += ["Generated by `toolbox-page` from the files it describes. Do not edit by hand;",
+            "change the source file and run it again.", ""]
+    if model["routing"]["raw"].strip():
+        out += ["## By job", ""]
+        raw = [l for l in model["routing"]["raw"].splitlines() if not l.startswith("## ")]
+        out += ["\n".join(raw).strip(), ""]
+    if model["rules"]:
+        out += ["## Rules", "", "| Rule | In short | File |", "|---|---|---|"]
+        for rule in model["rules"]:
+            out.append(f"| {md_cell(rule['title'])} | {md_cell(rule['gist'])} | `{rule['source']}` |")
+        out.append("")
+    if model["docs"]:
+        out += ["## Longer references", "", "| File | What it covers |", "|---|---|"]
+        for doc in model["docs"]:
+            out.append(f"| `{doc['name']}` | {md_cell(doc['title'])}. {md_cell(doc['desc'])} |")
+        out.append("")
+    for key, label, note in SECTIONS:
+        rows = model[key]
+        if not rows:
+            continue
+        out += [f"## {label}", "", note, ""]
+        if key == "hooks" and model["has_events"]:
+            out += ["| Hook | Runs at | What it does |", "|---|---|---|"]
+            for row in rows:
+                when = ", ".join(row.get("events") or []) or "not registered"
+                out.append(f"| `{row['name']}` | {md_cell(when)} | {md_cell(row['desc'])} |")
+        else:
+            out += ["| Name | What it does |", "|---|---|"]
+            for row in rows:
+                out.append(f"| `{row['name']}` | {md_cell(row['desc'])} |")
+        out.append("")
+    return "\n".join(out).rstrip() + "\n"
+
+
+# ---------------------------------------------------------------- html
+
+def inline(text: str) -> str:
+    """Escape, then render `code`, **bold** and [text](http link)."""
+    parts = re.split(r"(`[^`]*`)", str(text))
+    out = []
+    for part in parts:
+        if len(part) >= 2 and part.startswith("`") and part.endswith("`"):
+            out.append(f"<code>{html.escape(part[1:-1])}</code>")
+            continue
+        s = html.escape(part)
+        s = re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", s)
+
+        def link(m):
+            label, url = m.group(1), m.group(2)
+            if re.match(r"https?://", url):
+                return f'<a href="{url}" rel="noopener">{label}</a>'
+            return label
+        s = re.sub(r"\[([^\]]+)\]\(([^)\s]+)\)", link, s)
+        out.append(s)
+    return "".join(out)
+
+
+def html_blocks(blocks: list[dict]) -> str:
+    out = []
+    for block in blocks:
+        kind = block["kind"]
+        if kind == "para":
+            out.append(f'<p class="item">{inline(block["text"])}</p>')
+        elif kind == "code":
+            out.append(f'<pre class="item">{html.escape(block["text"])}</pre>')
+        elif kind == "list":
+            items = "".join(f'<li class="item">{inline(i)}</li>' for i in block["items"])
+            out.append(f"<ul>{items}</ul>")
+        elif kind == "table":
+            head = block["head"] + ["", ""]
+            out.append(f'<div class="pairs"><div class="pairhead"><span>{inline(head[0])}</span>'
+                       f'<span>{inline(head[1])}</span></div>')
+            for row in block["rows"]:
+                left = row[0] if row else ""
+                right = " · ".join(c for c in row[1:] if c)
+                out.append(f'<div class="pair item"><div class="job">{inline(left)}</div>'
+                           f'<div class="reach"><div class="clamp">{inline(right)}</div></div></div>')
+            out.append("</div>")
+    return "\n".join(out)
+
+
+def slug(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-") or "x"
+
+
+CSS = """
+:root{--bg:#fbfbfa;--panel:#fff;--line:#e3e2df;--ink:#1c1b19;--dim:#6b6862;--accent:#2f6f4e;
+--chip:#f1f0ed;--code:#f4f3f0;--mark:#fff1b8}
+@media (prefers-color-scheme:dark){:root{--bg:#141413;--panel:#1b1b19;--line:#2e2d2a;--ink:#e8e6e1;
+--dim:#93908a;--accent:#7fbf9a;--chip:#232320;--code:#232320;--mark:#4a4420;color-scheme:dark}}
+*{box-sizing:border-box}
+html{scroll-padding-top:104px}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 -apple-system,BlinkMacSystemFont,
+"Segoe UI",Helvetica,Arial,sans-serif}
+.wrap{max-width:1040px;margin:0 auto;padding:0 max(16px,env(safe-area-inset-right,0px)) 80px
+max(16px,env(safe-area-inset-left,0px))}
+header.top{padding:22px 0 0}
+.stick{position:sticky;top:0;z-index:5;background:var(--bg);border-bottom:1px solid var(--line);
+padding:10px 0}
+h1{font-size:22px;margin:0 0 2px;letter-spacing:-.01em}
+.lede{color:var(--dim);margin:0 0 10px;max-width:70ch}
+.bar{display:flex;gap:10px;flex-wrap:wrap;align-items:center}
+#q{flex:1 1 260px;min-width:0;font:inherit;padding:8px 12px;border:1px solid var(--line);
+border-radius:8px;background:var(--panel);color:var(--ink)}
+#q:focus{outline:2px solid var(--accent);outline-offset:1px}
+#count{color:var(--dim);font-size:13px;white-space:nowrap}
+nav{display:flex;gap:6px;flex-wrap:wrap;margin-top:8px}
+nav a{white-space:nowrap}
+nav a{font-size:13px;text-decoration:none;color:var(--ink);background:var(--chip);padding:3px 10px;
+border-radius:999px}
+nav a span{color:var(--dim);margin-left:4px}
+h2{font-size:18px;margin:44px 0 4px;letter-spacing:-.01em}
+.note{color:var(--dim);margin:0 0 14px;max-width:70ch}
+section.group{background:var(--panel);border:1px solid var(--line);border-radius:10px;
+padding:14px 16px;margin:12px 0}
+h3{font-size:15px;margin:0 0 8px}
+p.item{margin:6px 0;max-width:80ch;color:var(--dim)}
+ul{margin:6px 0;padding-left:20px;color:var(--dim)}
+pre{background:var(--code);border-radius:8px;padding:10px 12px;overflow-x:auto;font:12.5px/1.45
+ui-monospace,SFMono-Regular,Menlo,monospace;margin:8px 0}
+code{font:12.5px ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--code);padding:1px 5px;
+border-radius:4px;overflow-wrap:anywhere}
+a{color:var(--accent)}
+.pairs{margin:8px 0}
+.pairhead,.pair{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,7fr);gap:16px}
+.pairhead{font-size:12px;text-transform:uppercase;letter-spacing:.05em;color:var(--dim);
+padding-bottom:4px}
+.pair{padding:9px 0;border-top:1px solid var(--line)}
+.job{font-weight:550}
+.reach{color:var(--ink);min-width:0;overflow-wrap:anywhere}
+.clamp{display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.clamp.open{display:block}
+.more{font:inherit;font-size:13px;color:var(--accent);background:none;border:0;padding:2px 0;
+cursor:pointer}
+.rows{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:2px 16px}
+.row{display:grid;grid-template-columns:minmax(0,220px) minmax(0,1fr);gap:16px;padding:8px 0;
+border-top:1px solid var(--line)}
+.row:first-child,.rows .row.first{border-top:0}
+.name{min-width:0;overflow-wrap:anywhere}
+.desc{color:var(--dim);min-width:0}
+.when{display:inline-block;font-size:12px;background:var(--chip);border-radius:999px;padding:0 8px;
+margin:0 4px 2px 0;color:var(--ink)}
+.subs{color:var(--dim);font-size:13px;margin-top:3px}
+.src{color:var(--dim);font-size:12px}
+.empty{color:var(--dim);padding:30px 0}
+footer{color:var(--dim);font-size:13px;margin-top:48px;border-top:1px solid var(--line);
+padding-top:12px}
+[hidden]{display:none!important}
+@media (max-width:640px){.pairhead{display:none}.pair,.row{grid-template-columns:minmax(0,1fr);
+gap:3px}nav{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none}}
+"""
+
+JS = """
+(function(){
+var q=document.getElementById('q'),count=document.getElementById('count');
+var items=[].slice.call(document.querySelectorAll('.item'));
+var texts=items.map(function(e){return e.textContent.toLowerCase()});
+var total=items.length;
+function apply(){
+  var words=q.value.toLowerCase().split(/\\s+/).filter(Boolean),shown=0;
+  items.forEach(function(e,i){
+    var ok=words.every(function(w){return texts[i].indexOf(w)>=0});
+    e.hidden=!ok; if(ok)shown++;
+  });
+  [].forEach.call(document.querySelectorAll('.pairs,ul'),function(b){
+    b.hidden=words.length>0&&!b.querySelector('.item:not([hidden])');
+  });
+  [].forEach.call(document.querySelectorAll('[data-box]'),function(b){
+    var title=(b.getAttribute('data-title')||'').toLowerCase();
+    var whole=words.length>0&&words.every(function(w){return title.indexOf(w)>=0});
+    if(whole){[].forEach.call(b.querySelectorAll('.item,.pairs,ul'),function(e){
+      if(e.hidden){e.hidden=false;if(e.classList.contains('item'))shown++;}});}
+    b.hidden=!b.querySelector('.item:not([hidden])');
+  });
+  [].forEach.call(document.querySelectorAll('[data-part]'),function(p){
+    p.hidden=!p.querySelector('.item:not([hidden])');
+  });
+  count.textContent=words.length?shown+' of '+total+' shown':total+' entries';
+  document.getElementById('none').hidden=shown>0;
+}
+q.addEventListener('input',apply);
+document.addEventListener('keydown',function(e){
+  if(e.key==='/'&&document.activeElement!==q){e.preventDefault();q.focus();}
+  if(e.key==='Escape'&&document.activeElement===q){q.value='';apply();}
+});
+[].forEach.call(document.querySelectorAll('.clamp'),function(c){
+  if(c.scrollHeight>c.clientHeight+2){
+    var b=document.createElement('button');b.className='more';b.type='button';b.textContent='more';
+    b.addEventListener('click',function(){
+      var open=c.classList.toggle('open');b.textContent=open?'less':'more';});
+    c.parentNode.appendChild(b);
+  }
+});
+apply();
+})();
+"""
+
+
+def render_html(model: dict, stamp: str) -> str:
+    title = html.escape(model["title"])
+    nav: list[str] = []
+    body: list[str] = []
+
+    groups = model["routing"]["groups"]
+    if groups:
+        nav.append(f'<a href="#by-job">By job<span>{len(groups)}</span></a>')
+        body.append('<div data-part><h2 id="by-job">By job</h2>'
+                    '<p class="note">Start here. Find the job, then use what it names.</p>')
+        for group in groups:
+            body.append(f'<section class="group" data-box data-title="{html.escape(group["title"])}" '
+                        f'id="job-{slug(group["title"])}"><h3>{inline(group["title"])}</h3>'
+                        f'{html_blocks(group["blocks"])}</section>')
+        body.append("</div>")
+
+    if model["rules"]:
+        nav.append(f'<a href="#rules">Rules<span>{len(model["rules"])}</span></a>')
+        body.append('<div data-part><h2 id="rules">Rules</h2>'
+                    '<p class="note">How the work is done. One line each; the file holds the full '
+                    'text.</p><div class="rows">')
+        for rule in model["rules"]:
+            subs = ""
+            if rule["subs"]:
+                subs = '<div class="subs">Also: ' + " · ".join(inline(s) for s in rule["subs"]) + "</div>"
+            body.append(f'<div class="row item"><div class="name"><strong>{inline(rule["title"])}'
+                        f'</strong><div class="src">{html.escape(rule["source"])}</div></div>'
+                        f'<div class="desc">{inline(rule["gist"])}{subs}</div></div>')
+        body.append("</div></div>")
+
+    if model["docs"]:
+        nav.append(f'<a href="#references">References<span>{len(model["docs"])}</span></a>')
+        body.append('<div data-part><h2 id="references">Longer references</h2>'
+                    '<p class="note">The files that hold the full text of a rule.</p><div class="rows">')
+        for doc in model["docs"]:
+            body.append(f'<div class="row item"><div class="name"><code>{html.escape(doc["name"])}'
+                        f'</code></div><div class="desc"><strong>{inline(doc["title"])}</strong> '
+                        f'{inline(doc["desc"])}</div></div>')
+        body.append("</div></div>")
+
+    for key, label, note in SECTIONS:
+        rows = model[key]
+        if not rows:
+            continue
+        nav.append(f'<a href="#{key}">{label}<span>{len(rows)}</span></a>')
+        body.append(f'<div data-part><h2 id="{key}">{label}</h2><p class="note">{note}</p>'
+                    '<div class="rows">')
+        for row in rows:
+            when = ""
+            if key == "hooks" and model["has_events"]:
+                labels = row.get("events") or ["not registered"]
+                when = "".join(f'<span class="when">{html.escape(e)}</span>' for e in labels)
+            desc = inline(row["desc"]) if row["desc"] else '<span class="src">no description in the file</span>'
+            body.append(f'<div class="row item"><div class="name"><code>{html.escape(row["name"])}'
+                        f'</code></div><div class="desc">{when}{desc}</div></div>')
+        body.append("</div></div>")
+
+    return f"""<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>{title}</title>
+<style>{CSS}</style>
+</head>
+<body>
+<div class="wrap">
+<header class="top">
+<h1>{title}</h1>
+<p class="lede">The rules this setup works by, and everything it has for a job. Built from the
+files themselves, so it cannot drift from them.</p>
+</header>
+<div class="stick">
+<div class="bar"><input id="q" type="search" placeholder="Search a job, a tool or a rule  ( / )"
+aria-label="Search" autocomplete="off"><span id="count"></span></div>
+<nav>{''.join(nav)}</nav>
+</div>
+<main>
+{chr(10).join(body)}
+<p class="empty" id="none" hidden>Nothing matches. Try one word of the job, such as "wait" or
+"secret".</p>
+</main>
+<footer>{html.escape(stamp)}</footer>
+</div>
+<script>{JS}</script>
+</body>
+</html>
+"""
+
+
+# ---------------------------------------------------------------- main
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="toolbox-page",
+        description="Build one page of the rules and tools in an agent setup.",
+        epilog="Run with --help-full for the whole description.")
+    parser.add_argument("--routing", action="append", metavar="FILE")
+    parser.add_argument("--rules", action="append", metavar="FILE")
+    parser.add_argument("--docs", action="append", metavar="FILE")
+    parser.add_argument("--skills", action="append", metavar="DIR")
+    parser.add_argument("--commands", action="append", metavar="DIR")
+    parser.add_argument("--hooks", action="append", metavar="DIR")
+    parser.add_argument("--helpers", action="append", metavar="DIR")
+    parser.add_argument("--repos", action="append", metavar="DIR")
+    parser.add_argument("--settings", metavar="FILE")
+    parser.add_argument("--title", default="Toolbox")
+    parser.add_argument("--format", choices=["html", "md"], default=None)
+    parser.add_argument("--stamp", metavar="TEXT",
+                        help="footer text for the HTML page (default: date and machine name)")
+    parser.add_argument("-o", "--output", metavar="FILE")
+    parser.add_argument("--help-full", action="store_true")
+    args = parser.parse_args(argv)
+    if args.help_full:
+        print(__doc__)
+        return 0
+
+    fmt = args.format or ("md" if (args.output or "").endswith(".md") else "html")
+    model = build(args)
+    if fmt == "md":
+        text = render_md(model)
+    else:
+        stamp = args.stamp
+        if stamp is None:
+            stamp = (f"Generated {datetime.date.today().isoformat()} on "
+                     f"{socket.gethostname().split('.')[0]} by toolbox-page.")
+        text = render_html(model, stamp)
+
+    if args.output:
+        out = Path(args.output).expanduser()
+        tmp = out.with_name(out.name + ".tmp")
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, out)
+        counts = ", ".join(f"{len(model[k])} {k}" for k, _, _ in SECTIONS if model[k])
+        print(f"wrote {out} ({len(model['routing']['groups'])} job groups, "
+              f"{len(model['rules'])} rules, {counts})", file=sys.stderr)
+    else:
+        sys.stdout.write(text)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

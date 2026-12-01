@@ -105,6 +105,7 @@ bin/stop-scan                 How many of your short messages began with a go-ah
 bin/repeat-scan               What you and your agents keep doing by hand, and how many hours a year each repeat is worth
 bin/correction-log            One row per correction of which tool, workflow or repository to use
 bin/seen                      One row per outside talk, repository or post judged: adopt, skip or open
+bin/toolbox-page              One searchable page of your rules, helpers, commands, skills and hooks, built from the files
 tools/token-audit.py          Measure where your sessions actually spend tokens
 statusline.py                 Context-usage statusline — the /clear signal
 docs/                         Analysis & essays — a working day, automation break-even, token audit,
@@ -173,6 +174,12 @@ correction-log --scope '*' --job "writing release notes" --not "a hand-written s
 
 ```bash
 seen https://youtu.be/AbCdEfGhIjK
+```
+
+[`bin/toolbox-page`](bin/toolbox-page) builds one page a person can read from an agent setup: the rules, and every helper, slash command, skill and hook, each with its one-line description. An agent can read a long inventory; a person needs a page to search. It reads names, descriptions and headings from the files themselves, so the page is rebuilt, never kept by hand. It never reads a setting's value or a hook's command line, and the page loads nothing from the network. Give it your own "which tool for which job" notes with `--routing` and they become the first section. [`docs/toolbox.md`](docs/toolbox.md) is the page for this repository, and a test fails when it falls behind the files.
+
+```bash
+toolbox-page -o toolbox.html
 ```
 
 ## In practice
