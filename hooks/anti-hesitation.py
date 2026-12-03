@@ -53,6 +53,17 @@ _HESITATION_PATTERNS = [
 
 _COMPILED = [re.compile(p, re.IGNORECASE) for p in _HESITATION_PATTERNS]
 
+# A question about a step that should wait for the user: one that cannot be taken
+# back, reaches other people, or spends money. Read from the question and the
+# sentence before it, so an earlier mention of a deploy excuses nothing.
+_GATE = re.compile(
+    r"\bproduction\b|\bprod\b|\bdeploy|\bpublish|\breleas(?:e|ing)\b|\bmigrat"
+    r"|\bsend(?:ing)?\b|\bemail(?:ing)?\b|\bdelet|\bdrop(?:ping)?\b|\bwip(?:e|ing)\b|\boverwrit"
+    r"|force[- ]push|\bdestructive|irreversibl|cannot be undone|can't be undone"
+    r"|\bpurchas|\bbuy(?:ing)?\b|\bpay(?:ing|ment)?\b|\brefund",
+    re.IGNORECASE,
+)
+
 # Only inspect the tail of the message — a clarifying question mid-turn is fine;
 # a permission-seeking question as the CLOSER is the violation.
 _TAIL_CHARS = 600
@@ -69,6 +80,8 @@ def classify_hesitation(text: str) -> str | None:
     # The closer must actually end with a question mark — otherwise the trailing
     # text is a status sentence, not a request for permission.
     if not tail.rstrip().endswith("?"):
+        return None
+    if _GATE.search(" ".join(re.split(r"(?<=[.!?])\s+|\n+", tail.strip())[-2:])):
         return None
     for pat in _COMPILED:
         m = pat.search(tail)
@@ -299,7 +312,8 @@ def main() -> None:
         "Restate your closing as a status sentence describing the next move "
         "you're taking. The user can interrupt; do not require their permission. "
         "Example: instead of 'Want me to do X next?' say 'Doing X next — flag if "
-        "you want to stop.' "
+        "you want to stop.' If the step cannot be undone, reaches other people "
+        "or spends money, do not take it: say so and ask. "
         f"(Matched closer: {evidence!r})"
     )
 

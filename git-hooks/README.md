@@ -362,9 +362,21 @@ fixtures. They were replaced with stand-ins in the same change.
 Git honors exactly one `hooksPath`. Repos that set their own (Husky, lefthook)
 override the global one — they keep working but won't get these hooks. Repos
 with a hand-written `.git/hooks/post-commit`, `prepare-commit-msg` or `commit-msg` and no
-`core.hooksPath` are covered: each hook chains to that local script. Other
-local hook types are not chained, so if
-a repo relies on hand-written non-Husky hooks, install per-repo there instead.
+`core.hooksPath` are covered: each hook chains to that local script. The other client hooks
+(`pre-commit`, `pre-push` and so on) are covered by `run-local-hook`, which
+`install.sh` copies under each name. It runs the repo's own hook and returns its
+exit status, so a refused commit or push stays refused.
+
+Two cases still need you:
+
+- **`reference-transaction` is not passed through.** Git starts it several times
+  per command. Use a per-repo install where a repo depends on it.
+- **A hook you already keep in the global folder is left alone.** The installer
+  names it. Check that it calls the repo's hook of the same name, as the secret
+  scan above does.
+
+Before December 2026 a global install skipped those hooks. Run `install.sh`
+again to add them.
 
 ## Files
 
@@ -379,4 +391,6 @@ a repo relies on hand-written non-Husky hooks, install per-repo there instead.
 | `public-content-guard.py` | Refuses a commit that adds a name from your private marker list |
 | `claude-review-run.sh` | Background worker that calls `claude` and writes the review |
 | `claude-review.conf.example` | Per-repo config template |
+| `run-local-hook` | Runs a repo's own hook of the same name, so a global install does not silence it |
 | `install.sh` | Global or per-repo installer |
+| `install.test.sh` | Regression test: a repo's own hooks still run after a global install |
