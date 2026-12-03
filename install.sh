@@ -140,10 +140,14 @@ if ensure("SessionEnd",       f"python3 {claude_dir}/hooks/session-reaper.py rea
 # fails open elsewhere.
 if ensure("PreToolUse",       f"python3 {claude_dir}/hooks/read-guard.py", 15, matcher="Read"):                   added.append("PreToolUse[Read]:read-guard")
 # Process-argv guard: deny commands that print other processes' argv
-# (pgrep -fl, ps aux, /proc/*/cmdline). Dev servers pass secrets as argv, and
-# the output lands in a persisted transcript (measured: ~7 credentials leaked
-# twice in one day). Safe forms and a redactor stage pass. Fails open.
-if ensure("PreToolUse",       f"python3 {claude_dir}/hooks/process-argv-guard.py", 5, matcher="Bash"):           added.append("PreToolUse[Bash]:process-argv-guard")
+# (pgrep -fl, ps aux, /proc/*/cmdline), launchd's environment (launchctl print,
+# getenv), or the live Codex config. All three hold secrets, and the output
+# lands in a persisted transcript (measured: ~7 credentials leaked twice in one
+# day; one token in four transcripts). Safe forms pass. Fails open.
+# Read and Grep are gated for the config file only. Migrate the Bash-only block.
+ARGV_GUARD = f"python3 {claude_dir}/hooks/process-argv-guard.py"
+drop("PreToolUse", ARGV_GUARD, matcher="Bash")
+if ensure("PreToolUse",       ARGV_GUARD, 5, matcher="Bash|Read|Grep"):                                          added.append("PreToolUse[Bash|Read|Grep]:process-argv-guard")
 # Output trim: read-guard's counterpart on the Bash side. Rewrites oversized
 # Bash stdout (head + tail + rescued error lines, original spilled to disk)
 # before the model sees it. Bash only; never Read/Edit/Agent. Fails open.

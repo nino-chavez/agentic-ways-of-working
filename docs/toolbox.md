@@ -80,7 +80,7 @@ Scripts the agent app runs by itself, at an event such as a tool call.
 | `campsite.py` | UserPromptSubmit hook — inject Campsite Mode directive when enabled. |
 | `connector-reaper.py` | Connector reaper — audits and reaps orphaned MCP connector processes. |
 | `output-trim.py` | Output trim — cut oversized Bash output before the model sees it. |
-| `process-argv-guard.py` | Process-argv guard — deny shell commands that print other processes' argv. |
+| `process-argv-guard.py` | Process-argv guard — deny commands that print other processes' argv, launchd's environment, or the live Codex config. |
 | `read-guard.py` | Read-cost guard — cut token waste from oversized images and redundant re-reads. |
 | `session-closeout.py` | Prompt hook that routes explicit closeout language to the closeout skill. |
 | `session-reaper.py` | Session reaper — mechanical backstop for agent resource accumulation. |

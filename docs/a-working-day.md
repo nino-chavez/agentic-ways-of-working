@@ -82,7 +82,8 @@ Small scripts run before the agent acts and can refuse the action.
 - [`read-guard.py`](../hooks/read-guard.py) refuses the first read of an
   oversized image and hands back a smaller copy. A retry is allowed.
 - [`process-argv-guard.py`](../hooks/process-argv-guard.py) refuses to print
-  another process's command line, which can hold a secret.
+  another process's command line, launchd's environment, or the live Codex
+  config. Each can hold a secret.
 - Three reapers clean up what sessions leave behind: build output, connector
   processes, and dev servers.
 

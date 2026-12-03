@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Process-argv guard — deny shell commands that print other processes' argv.
+"""Process-argv guard — deny commands that print other processes' argv, launchd's environment, or the live Codex config.
 
 Local dev servers take secrets as arguments: `wrangler pages dev ... --binding
 ANTHROPIC_API_KEY=...`. Any local user can read a process's argv, which is
@@ -14,6 +14,10 @@ the second leak and did not prevent it, because that session had loaded its
 memory index before the rule was written. A prose rule cannot reach a session
 that is already running; a hook can.
 
+Two more sources were added on 2026-12-02, after one live token was found in
+four transcripts (2026-11-06, 11-24, 11-30, 12-02): three reads of the live
+Codex config with `grep -A` or `sed`, and one `launchctl print`.
+
 What is denied, per pipeline:
   pgrep  with -l / -a in any short-option cluster (-fl, -lf, -la), --list-full,
          --list-name.  Bare `pgrep -f` prints pids only and passes.
@@ -26,21 +30,39 @@ What is denied, per pipeline:
   /proc/<pid>/cmdline or /environ read by any command or redirection.
   pstree and procs, which print full command lines by default (neither is
          installed here as of 2026-10-07; one brew install would open the hole).
-A later stage in the same pipeline that is the canonical redactor (REDACTOR
-below), `wc`, or `grep -c`/`-q` makes the pipeline safe.
+  launchctl print and dumpstate, which list launchd's environment with values
+         (the token was in `print` of one job and of a whole gui domain), and
+         procinfo, which needs root and was not measured. `launchctl getenv`
+         for any name: a name filter misses DATABASE_URL and `getenv "$k"`.
+         `launchctl list <label>` holds no environment and passes.
+  ~/.codex/config.toml, its copies beside it (config.toml.bak...) and the ones
+         under ~/.local/state, read by a command that prints file contents
+         (READERS below), by `grep -r` over ~/.codex, or by the Read and Grep
+         tools. The file is a materialized 1Password template, so its header
+         values are live. Commands that only write it or name it pass.
+
+What makes a pipeline safe: a stage, the leaking one included, whose stdout
+goes to /dev/null, or a later stage that is `wc`, `grep -c`/`-q`, or the filter
+for that source. The filters differ because the formats do. REDACTOR blanks
+NAME=value and nothing else: launchd prints `NAME => value` and the config has
+`Name = "value"`, and both come through it untouched (the tests run it). So
+launchd output needs LAUNCHD_FILTER, and the config has no filter: a TOML value
+can span lines. Output sent to a file is not safe; it is one `cat` away.
 
 Parsing, not substring matching: commands are split with shlex after heredoc
 bodies are dropped, so a commit message, an echo, or a heredoc documenting the
 rule passes (browse-profile-guard learned this on 2026-08-27). Wrappers are
 stripped (sudo, env, xargs, timeout, watch, VAR=...), and `sh|bash|zsh -c`,
-`eval`, `$(...)`, backticks and a heredoc fed to a shell (`bash <<EOF`) are
-analysed as commands of their own. Codex's
+`eval`, `$(...)`, `<(...)`, backticks and a heredoc fed to a shell (`bash <<EOF`)
+are analysed as commands of their own. A config path is followed through `cd`,
+`F=path` and `for f in path` inside the same command. Codex's
 code-mode `exec` tool (`tools.exec_command({cmd: ...})`) is read too; the
 Codex adapter runs this file with `check`.
 
 This is a guardrail against the reflexive check, not a sandbox: a python
-heredoc calling subprocess, `ssh host ps aux`, or a deliberately obfuscated
-command gets through.
+heredoc calling subprocess or opening the config, `ssh host ps aux`, a copy of
+the config under another name, a shell function that reads "$1", or a
+deliberately obfuscated command gets through.
 
 Always deny, never deny-once: the measured failure is an agent that had the
 rule in context and ran the command anyway, so the retry must not pass. The
@@ -52,7 +74,9 @@ Escape hatch:
 """
 from __future__ import annotations
 
+import fnmatch
 import json
+import os
 import re
 import shlex
 import sys
@@ -68,11 +92,26 @@ OVERRIDE_FILE = Path.home() / ".claude" / "cache" / "process-argv-guard" / ".gua
 REDACTOR_CORE = r"s/([A-Za-z0-9_.-]+=)[^[:space:]]+/\1REDACTED/g"
 REDACTOR = f"sed -E '{REDACTOR_CORE}'"
 
+# Drops every `... {` block of `NAME => value` lines, through its closing brace,
+# so a value that spans lines goes too. Keeps state, pid, runs, last exit code.
+# Checked 2026-12-02 against real `launchctl print` and `dumpstate` output held
+# in memory: the live token was in the input and not in what came out.
+LAUNCHD_FILTER_CORE = "/=>/,/}/d"
+LAUNCHD_FILTER = f"sed '{LAUNCHD_FILTER_CORE}'"
+
+# What a leak prints; picks the filter that clears it and the message.
+ARGV, LAUNCHD, GETENV, CONFIG = "argv", "launchd", "launchd-value", "codex-config"
+Hit = tuple[str, str]  # (source, headline)
+
 MAX_DEPTH = 4
 OPS = ";&|()<>\n"
-HEREDOC = re.compile(r"(<<-?\s*['\"]?(\w+)['\"]?)([^\n]*)\n(.*?)\n\s*\2\b", re.S)
+HEREDOC = re.compile(r"((?<!<)<<-?\s*['\"]?(\w+)['\"]?)([^\n]*)\n(.*?)\n\s*\2\b", re.S)
 SUBST = re.compile(r"\$\(([^()]*)\)|`([^`]*)`")
 SINGLE_QUOTED = re.compile(r"'[^']*'")
+# Stands in for a substitution that was cut out and analysed on its own: a
+# private-use character, which no path holds.
+CUT = "\ue000"
+TO_DEV_NULL = "\0stdout-to-dev-null"  # a word no command line can hold
 ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 PROC_PATH = re.compile(r"^<?/proc/[^/\s]+/(cmdline|environ)$")
 
@@ -97,6 +136,27 @@ PS_VALUE_OPTS = set("GgMNOopqtUu")
 # pgrep short options that take a value.
 PGREP_VALUE_OPTS = set("dFGgJMNPstUu")
 
+LAUNCHCTL_LEAKS = {
+    "print": "launchctl print lists launchd's environment, values included",
+    "dumpstate": "launchctl dumpstate lists every job's environment, values included",
+    "procinfo": "launchctl procinfo prints a process's arguments and environment",
+}
+
+GREPS = {"grep", "egrep", "fgrep", "zgrep", "ugrep", "ug", "rg", "ag", "ack"}
+# Commands that print the contents of a file they are given. A blocklist, unlike
+# ps above: a path argument is usually a write or a name (cp, chmod, stat,
+# op inject -o, render-home.py), and denying those would break dotfiles-sync.
+READERS = GREPS | {
+    "cat", "tac", "bat", "batcat", "less", "more", "most", "head", "tail", "sed", "gsed", "awk",
+    "gawk", "mawk", "perl", "ruby", "cut", "sort", "uniq", "nl", "tr", "rev", "fold", "fmt", "pr",
+    "column", "paste", "comm", "join", "expand", "strings", "od", "xxd", "hexdump", "base64",
+    "diff", "gdiff", "sdiff", "colordiff", "delta", "difft", "jq", "yq", "tomlq", "dasel", "taplo",
+    "done",  # while read ...; done < file
+}
+# Short options that take a value, so a letter inside the value is not an option.
+GREP_VALUE_OPTS = {"rg": set("ABCEMTdefgjmrt")}
+GREP_VALUE_OPTS_DEFAULT = set("ABCDdefm")
+
 # Codex code mode: `tools.exec_command({cmd:"..."})` inside an `exec` call.
 JS_CMD = re.compile(r"""(?:\bcmd|["']cmd["'])\s*:\s*(["'`])((?:\\.|(?!\1).)*)\1""", re.S)
 JS_ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "\n": ""}
@@ -108,10 +168,91 @@ def base(word: str) -> str:
 
 # --- parsing ---------------------------------------------------------------
 
+def after_quote(s: str, i: int) -> int:
+    """Index after the single-quoted string whose opening quote is at i."""
+    return s.index("'", i + 1) + 1
+
+
+def after_paren(s: str, i: int) -> int:
+    """Index after the `)` that closes the `(` before i. ValueError when none does."""
+    depth, quoted = 1, False
+    while i < len(s):
+        c = s[i]
+        if c == "\\":
+            i += 2
+        elif c == "'" and not quoted:
+            i = after_quote(s, i)
+        elif s.startswith("$(", i) and quoted:  # has its own quoting inside "..."
+            i = after_paren(s, i + 2)
+        else:
+            if c == '"':
+                quoted = not quoted
+            elif c == "(" and not quoted:
+                depth += 1
+            elif c == ")" and not quoted:
+                depth -= 1
+                if not depth:
+                    return i + 1
+            i += 1
+    raise ValueError("unbalanced parenthesis")
+
+
+def cut_substitutions(s: str, heredoc: bool = False) -> tuple[str, list[str]]:
+    """Split a command into itself with every `$(...)`, backtick pair, `<(...)`
+    and `>(...)` replaced by CUT, and the commands that were inside. Single
+    quotes are data, an escaped `\\$(` or backtick is literal, and comments are
+    dropped. A heredoc body has no quoting of its own. ValueError when a quote
+    or parenthesis never closes.
+
+    Cutting matters for what is left: in `launchctl print gui/$(id -u)/x | wc -l`
+    the parentheses otherwise end the pipeline before `wc` is seen."""
+    out: list[str] = []
+    inner: list[str] = []
+    quoted = heredoc
+    i = 0
+    while i < len(s):
+        c = s[i]
+        if c == "\\":
+            out.append(s[i:i + 2])
+            i += 2
+            continue
+        if c == "'" and not quoted:
+            end = after_quote(s, i)
+            out.append(s[i:end])
+            i = end
+            continue
+        if c == "#" and not quoted and (i == 0 or s[i - 1] in " \t\n;&|()"):
+            while i < len(s) and s[i] != "\n":
+                i += 1
+            continue
+        if s.startswith("$(", i) or (not quoted and s[i:i + 2] in ("<(", ">(")):
+            end = after_paren(s, i + 2)
+            inner.append(s[i + 2:end - 1])
+            out.append(CUT)
+            i = end
+            continue
+        if c == "`":
+            end = i + 1
+            while end < len(s) and s[end] != "`":
+                end += 2 if s[end] == "\\" else 1
+            if end >= len(s):
+                raise ValueError("unbalanced backtick")
+            inner.append(s[i + 1:end].replace("\\`", "`"))
+            out.append(CUT)
+            i = end + 1
+            continue
+        if c == '"' and not heredoc:
+            quoted = not quoted
+        out.append(c)
+        i += 1
+    return "".join(out), inner
+
+
 def pipelines(command: str) -> list[list[list[str]]]:
     """Pipelines -> stages -> words. Redirection operators and their targets are
     dropped, except that an input redirection target stays as a `<path` word so
-    a /proc read through `<` is still seen."""
+    a /proc read through `<` is still seen, and a stage whose stdout ends up at
+    /dev/null carries TO_DEV_NULL."""
     lex = shlex.shlex(command, posix=True, punctuation_chars=OPS)
     lex.whitespace = " \t\r"
     lex.whitespace_split = True
@@ -121,22 +262,12 @@ def pipelines(command: str) -> list[list[list[str]]]:
     out: list[list[list[str]]] = []
     stages: list[list[str]] = []
     cur: list[str] = []
-    in_comment = False
     i = 0
     while i < len(toks):
         t = toks[i]
         is_op = bool(t) and all(c in OPS for c in t)
-        if in_comment:
-            if is_op and "\n" in t:
-                in_comment = False
-            else:
-                i += 1
-                continue
         if not is_op:
-            if t.startswith("#"):
-                in_comment = True
-            else:
-                cur.append(t)
+            cur.append(t)  # comments are gone; a quoted "# heading" is a word
             i += 1
             continue
         if "<" in t or ">" in t:
@@ -145,6 +276,14 @@ def pipelines(command: str) -> list[list[list[str]]]:
                 cur.append("<<<" + target)  # a here-string is read as input
             elif "<" in t and target:
                 cur.append("<" + target)
+            else:
+                # shlex splits `2>` into "2" and ">". A lone digit here is taken as
+                # the descriptor, so `head -n 2 >/dev/null` is denied, not passed.
+                fd = cur.pop() if cur and re.fullmatch(r"\d", cur[-1]) and "&>" not in t else "1"
+                if fd == "1":  # the last redirection of stdout wins
+                    cur = [w for w in cur if w != TO_DEV_NULL]
+                    if target == "/dev/null":
+                        cur.append(TO_DEV_NULL)
             i += 2
             continue
         # A line break after `|` continues the pipeline. shlex merges an operator
@@ -207,6 +346,208 @@ def unwrap(words: list[str]) -> list[str]:
             continue
         break
     return words
+
+
+# --- the live Codex config ---------------------------------------------------
+
+def bounded(values: list[str]) -> list[str]:
+    """At most 64 different values, the ones that can name the live config first."""
+    return sorted(dict.fromkeys(values), key=lambda v: not re.search(r"\.codex|config\.toml", v))[:64]
+
+
+class Scope:
+    """Where a relative path and a variable can point, as far as one command says.
+
+    Folders and values are only ever added. Which one holds at a given word depends
+    on subshells, branches, `case` patterns and child shells, and a wrong answer
+    there lets a read through (reviews of 0a28ecb and f6d6c97). Keeping them all
+    costs a denial when one line both visits ~/.codex and reads another folder's
+    config.toml by relative path; an absolute path clears it."""
+
+    def __init__(self, cwd: object = "") -> None:
+        self.home = str(Path.home())
+        self.codex = os.path.join(self.home, ".codex")
+        self.cwds = [cwd if isinstance(cwd, str) else ""]
+        self.vars = {"HOME": [self.home], "CODEX_HOME": [self.codex]}
+
+    def expand(self, word: str) -> list[str]:
+        """The values a word can take. An unknown variable stays as written."""
+        values = [re.sub(r"^~(?=/|$)", lambda _: self.home, word)]
+        for name, known in self.vars.items():
+            ref = re.compile(r"\$(?:%s\b|\{%s\})" % (name, name))
+            if any(ref.search(v) for v in values):
+                values = bounded([ref.sub(lambda _, k=k: k, v) for v in values for k in known])
+        return values
+
+    def note(self, words: list[str]) -> None:
+        """Remember `F=path`, `for f in paths` and `cd dir` for the commands after it."""
+        while words and words[0] in SHELL_KEYWORDS:
+            words = words[1:]
+        if words[:1] == ["for"] and words[2:3] == ["in"]:
+            self.add(words[1], [v for w in words[3:] for v in self.expand(w)])
+        elif words[:1] == ["cd"]:
+            for w in words[1:]:
+                if not w.startswith("-"):
+                    went = [os.path.normpath(os.path.join(c, v)) for c in self.cwds for v in self.expand(w)]
+                    self.cwds = bounded(went + self.cwds)
+                    break
+        else:
+            for w in words[1:] if words[:1] in (["export"], ["local"], ["readonly"]) else words:
+                name, eq, value = w.partition("=")
+                if not (eq and name.isidentifier()):
+                    break
+                self.add(name, self.expand(value))
+
+    def add(self, name: str, values: list[str]) -> None:
+        self.vars[name] = bounded(values + self.vars.get(name, [])) or [""]
+
+    def paths(self, word: str) -> list[str]:
+        word = word.strip("\"'")
+        word = re.sub(r"\{[^{}]*\bconfig\.toml\b[^{}]*\}", "config.toml", word)  # {a,config.toml}
+        return [os.path.normpath(os.path.join(c, v)) for v in self.expand(word) if v for c in self.cwds]
+
+    def is_live_config(self, word: str) -> bool:
+        for path in self.paths(word):
+            folder, name = os.path.split(path)
+            if name == "config.toml.opvault":
+                continue
+            if not (name.startswith("config.toml")
+                    or (re.search(r"[*?\[]", name) and fnmatch.fnmatch("config.toml", name))):
+                continue
+            if folder == self.codex:
+                return True
+            if re.search(r"(^|/)\.codex\}?$", folder):
+                # Copies that bootstrap backs up, or a folder only the shell knows.
+                if folder.startswith(os.path.join(self.home, ".local", "state") + os.sep):
+                    return True
+                if "$" in folder or CUT in folder:
+                    return True
+        return False
+
+    def is_codex_folder(self, word: str) -> bool:
+        return self.codex in self.paths(word)
+
+
+# The live file and the backup names seen beside it: same tokens, and a filter on
+# `config.toml` or on the toml type leaves the backups in.
+CONFIG_NAMES = ("config.toml", "config.toml.bak.20260822-073812", "config.toml.pre-fix-20260822")
+
+
+def covers_config(globs: list[str], types: list[str]) -> bool:
+    """Whether a folder search with these name filters still opens the live
+    config or a backup of it. A leading `!` leaves names out."""
+    def matches(glob: str, name: str) -> bool:
+        group = re.search(r"\{([^{}]*)\}", glob)
+        if group:
+            return any(matches(glob[:group.start()] + part + glob[group.end():], name)
+                       for part in group.group(1).split(","))
+        return fnmatch.fnmatch(name, re.sub(r"^/|^(\*\*/)+", "", glob))
+
+    wanted = [g for g in globs if not g.startswith("!")]
+    if wanted:
+        return any(matches(g, name) for g in wanted for name in CONFIG_NAMES)
+    if all(any(matches(g[1:], name) for g in globs) for name in CONFIG_NAMES):
+        return False
+    chosen = [t for t in types if not t.startswith("!")]
+    return not chosen or bool({"toml", "all"} & set(chosen))
+
+
+# Long options that take a separate value, and what the value is. An unknown one
+# would make its value look like the pattern, and the pattern like a path.
+GREP_LONG_VALUES = {
+    "--regexp": "pattern", "--file": "pattern",
+    "--include": "glob", "--glob": "glob", "--iglob": "glob", "--exclude": "!glob",
+    "--type": "type", "--type-not": "!type",
+    **dict.fromkeys((
+        "--after-context", "--before-context", "--context", "--max-count",
+        "--binary-files", "--devices", "--directories", "--exclude-dir", "--exclude-from", "--label",
+    ), ""),
+}
+RG_LONG_VALUES = GREP_LONG_VALUES | dict.fromkeys((  # from `rg --help`
+    "--color", "--colors", "--context-separator", "--dfa-size-limit", "--encoding", "--engine",
+    "--field-context-separator", "--field-match-separator", "--generate", "--hostname-bin",
+    "--hyperlink-format", "--ignore-file", "--max-columns", "--max-depth", "--max-filesize",
+    "--path-separator", "--pre", "--pre-glob", "--regex-size-limit", "--replace", "--sort",
+    "--sortr", "--threads", "--type-add", "--type-clear"), "")
+
+
+def grep_args(name: str, args: list[str]) -> tuple[bool, bool, list[str]]:
+    """(prints no matching text, a folder search that opens the config, file operands)"""
+    takes_value = GREP_VALUE_OPTS.get(name, GREP_VALUE_OPTS_DEFAULT)
+    long_values = RG_LONG_VALUES if name == "rg" else GREP_LONG_VALUES
+    # ripgrep's -L is --follow: it still prints matching lines.
+    silent_opts = "cql" if name == "rg" else "cqlL"
+    silent = has_pattern = False
+    recursive = name in ("rg", "ag", "ack")
+    globs: list[str] = []
+    types: list[str] = []
+    operands: list[str] = []
+
+    def value(kind: str, text: str) -> None:
+        nonlocal has_pattern
+        has_pattern |= kind == "pattern"
+        if kind.endswith("glob"):
+            globs.append(kind[:-4] + text)
+        elif kind.endswith("type"):
+            types.append(kind[:-4] + text)
+
+    i = 0
+    while i < len(args):
+        a = args[i]
+        following = args[i + 1] if i + 1 < len(args) else ""
+        i += 1
+        if a == "--":
+            operands += args[i:]
+            break
+        if a.startswith("--"):
+            opt, eq, text = a.partition("=")
+            silent |= opt in ("--count", "--quiet", "--silent", "--files-with-matches",
+                              "--files-without-match", "--files")
+            recursive |= opt in ("--recursive", "--dereference-recursive")
+            if opt in long_values:
+                value(long_values[opt], text if eq else following)
+                i += 0 if eq else 1
+        elif a.startswith("-") and len(a) > 1:
+            for j, ch in enumerate(a[1:], 1):
+                if ch in takes_value:
+                    kind = {"e": "pattern", "f": "pattern", "g": "glob", "t": "type", "T": "!type"}.get(ch, "")
+                    value(kind, a[j + 1:] or following)
+                    i += 0 if a[j + 1:] else 1
+                    break
+                silent |= ch in silent_opts
+                recursive |= ch in "rR"
+        else:
+            operands.append(a)
+    if not has_pattern:
+        operands = operands[1:]  # the pattern; it may well be the config's path
+    return silent, recursive and covers_config(globs, types), operands
+
+
+def config_leak(name: str, args: list[str], scope: Scope, piped: bool = False) -> Hit | None:
+    files = [a[1:] for a in args if a.startswith("<") and not a.startswith("<<")]
+    operands = [a for a in args if not a.startswith("<")]
+    if name in GREPS:
+        silent, recursive, operands = grep_args(name, operands)
+        if silent:
+            return None
+        if recursive and not operands and not files and not piped:
+            operands = ["."]  # no path: the current directory
+        if recursive and any(scope.is_codex_folder(a) for a in operands):
+            return CONFIG, f"{name} over ~/.codex prints lines of config.toml"
+    elif name == "git" and "--no-index" in args:
+        pass
+    elif name not in READERS:
+        return None
+    elif name in ("sed", "gsed") and any(
+            re.match(r"-[Enrsuzla]*[iI]|--in-place", a) for a in operands):
+        return None
+    elif name in ("perl", "ruby") and any(re.match(r"-[0-9pnlaw]*i", a) for a in operands):
+        return None
+    elif name in ("diff", "gdiff") and any(a in ("-q", "--brief") for a in operands):
+        return None
+    if any(scope.is_live_config(f) for f in files + operands):
+        return CONFIG, f"{name} on the live Codex config"
+    return None
 
 
 # --- per-command decisions --------------------------------------------------
@@ -296,7 +637,9 @@ def pgrep_leak(args: list[str]) -> str | None:
     return None
 
 
-def sanitizes(words: list[str]) -> bool:
+def sanitizes(words: list[str], source: str) -> bool:
+    if TO_DEV_NULL in words:
+        return True
     words = unwrap(words)
     if not words:
         return False
@@ -304,47 +647,55 @@ def sanitizes(words: list[str]) -> bool:
     if name == "wc":
         return True
     if name == "sed":
-        # Only the canonical redactor, alone: a sed that merely says REDACTED is
-        # not one, and `-e p` / `-n` before it would print lines unredacted.
+        # Only the canonical filter for this source, alone: a sed that merely says
+        # REDACTED is not one, and `-e p` / `-n` before it would print lines as
+        # they are.
         args = words[1:]
-        return (any(REDACTOR_CORE in w for w in args)
+        if source == LAUNCHD:  # exact: `s/=>/:/;/=>/,/}/d` holds it and drops nothing
+            return [w.strip("\"'") for w in args if w not in ("-E", "-r", "-e")] == [LAUNCHD_FILTER_CORE]
+        return (source == ARGV and any(REDACTOR_CORE in w for w in args)
                 and all(w in ("-E", "-r", "-e") or REDACTOR_CORE in w for w in args))
     if name in ("grep", "egrep", "rg"):
-        for w in words[1:]:
-            if w in ("--count", "--quiet", "--silent"):
-                return True
-            if w.startswith("-") and not w.startswith("--") and ("c" in w or "q" in w):
-                return True
+        return grep_args(name, words[1:])[0]
     return False
 
 
-def stage_leak(words: list[str], depth: int) -> str | None:
+def stage_leak(words: list[str], depth: int, scope: Scope, piped: bool) -> Hit | None:
     if any(PROC_PATH.match(w) for w in words):
-        return "reading /proc/<pid>/cmdline or environ"
-    words = unwrap(words)
+        return ARGV, "reading /proc/<pid>/cmdline or environ"
+    words = [w for w in unwrap(words) if w != TO_DEV_NULL]
     if not words:
         return None
+    if words[0].startswith("<"):  # no command: $(<file), or `< file` in zsh
+        return config_leak("cat", words, scope)
     name = base(words[0])
     args = words[1:]
     if name == "ps":
-        return ps_leak(args)
+        headline = ps_leak(args)
+        return (ARGV, headline) if headline else None
     if name == "pgrep":
-        return pgrep_leak(args)
+        headline = pgrep_leak(args)
+        return (ARGV, headline) if headline else None
     if name in ("pstree", "procs"):  # both print full command lines by default
-        return f"{name} printing full command lines"
+        return ARGV, f"{name} printing full command lines"
+    if name == "launchctl":
+        if args[:1] == ["getenv"]:  # a bare value: no filter can tell it from text
+            return GETENV, "launchctl getenv prints the value"
+        headline = LAUNCHCTL_LEAKS.get(args[0]) if args else None
+        return (LAUNCHD, headline) if headline else None
     if name in SHELLS:
         for a in args:
             if a.startswith("<<<"):  # bash <<< 'ps aux'
-                return analyze(a[3:], depth + 1)
+                return analyze(a[3:], depth + 1, scope)
         for k, a in enumerate(args):
             if a.startswith("-") and not a.startswith("--") and "c" in a[1:]:
                 if k + 1 < len(args):
-                    return analyze(args[k + 1], depth + 1)
+                    return analyze(args[k + 1], depth + 1, scope)
                 return None
         return None
     if name == "eval":
-        return analyze(" ".join(args), depth + 1)
-    return None
+        return analyze(" ".join(args), depth + 1, scope)
+    return config_leak(name, args, scope, piped)
 
 
 def heredoc_to_shell(command: str, m: re.Match) -> bool:
@@ -364,33 +715,33 @@ def heredoc_to_shell(command: str, m: re.Match) -> bool:
     return False
 
 
-def analyze(command: str, depth: int = 0) -> str | None:
+def substitutions(command: str, heredoc: bool = False) -> tuple[str, list[str]]:
+    """Command substitutions run even inside double quotes; single quotes are data.
+    An escaped backtick or \\$( is literal text, not a substitution: a commit
+    message quoting `ps aux | grep` in double quotes was denied (2026-10-07)."""
+    try:
+        return cut_substitutions(command, heredoc)
+    except ValueError:  # a quote or parenthesis never closes: take what can be found
+        scan = re.sub(r"\\[`$]", "", SINGLE_QUOTED.sub("''", command))
+        return (re.sub(r"(?<!\\)`", " ; ", command),
+                [m.group(1) or m.group(2) or "" for m in SUBST.finditer(scan)])
+
+
+def analyze(command: str, depth: int, scope: Scope) -> Hit | None:
     if depth > MAX_DEPTH or not command.strip():
         return None
     command = re.sub(r"\\\r?\n", " ", command)
+    inners: list[str] = []
     for m in HEREDOC.finditer(command):
         if not re.search(r"['\"]", m.group(1)):
             # An unquoted delimiter still runs $(...) and backticks in the body.
-            for sub in SUBST.finditer(m.group(4)):
-                hit = analyze(sub.group(1) or sub.group(2) or "", depth + 1)
-                if hit:
-                    return hit
+            inners += substitutions(m.group(4), heredoc=True)[1]
         if heredoc_to_shell(command, m):
-            hit = analyze(m.group(4), depth + 1)
-            if hit:
-                return hit
+            inners.append(m.group(4))
     command = HEREDOC.sub(r"\1\3", command)
 
-    # Command substitutions run even inside double quotes; single quotes are data.
-    # An escaped backtick or \$( is literal text, not a substitution: a commit
-    # message quoting `ps aux | grep` in double quotes was denied (2026-10-07).
-    scan = re.sub(r"\\[`$]", "", SINGLE_QUOTED.sub("''", command))
-    for m in SUBST.finditer(scan):
-        hit = analyze(m.group(1) or m.group(2) or "", depth + 1)
-        if hit:
-            return hit
-
-    flat = re.sub(r"(?<!\\)`", " ; ", command)
+    flat, cut = substitutions(command)
+    inners += cut
     try:
         parsed = pipelines(flat)
     except ValueError:
@@ -402,9 +753,16 @@ def analyze(command: str, depth: int = 0) -> str | None:
 
     for stages in parsed:
         for k, words in enumerate(stages):
-            hit = stage_leak(words, depth)
-            if hit and not any(sanitizes(later) for later in stages[k + 1:]):
+            hit = stage_leak(words, depth, scope, piped=k > 0)
+            if hit and TO_DEV_NULL not in words and not any(
+                    sanitizes(later, hit[0]) for later in stages[k + 1:]):
                 return hit
+        scope.note(stages[0])
+    # After the outer commands, so every folder and path the line sets is known.
+    for inner in inners:
+        hit = analyze(inner, depth + 1, scope)
+        if hit:
+            return hit
     return None
 
 
@@ -426,26 +784,67 @@ def read_payload() -> dict:
     return payload if isinstance(payload, dict) else {}
 
 
-def deny(headline: str) -> None:
+MESSAGES = {
+    ARGV: f"""\
+Local dev servers pass secrets as argv (wrangler pages dev --binding KEY=value).
+This output would land in the session transcript, which is persisted,
+ingested by Recall, and archived to R2. On 2026-10-07 `pgrep -fl` leaked
+about seven live credentials this way, in two sessions.
+
+Check for a process without printing its arguments:
+  pgrep -f <pattern>               pids only
+  pgrep -f <pattern> | wc -l       a count
+  ps -o pid=,comm= -p <pid>        pid and executable name
+  ps -axc                          every process, names only (macOS)
+
+If the arguments really must be seen, pipe them through the redactor as a
+later stage of the same pipeline:
+  ... | {REDACTOR}
+It blanks every NAME=value. A secret passed as a separate argument
+(--token abc) is not covered.""",
+    LAUNCHD: f"""\
+launchd's environment holds live tokens, and this output would land in the
+session transcript, which is persisted, ingested by Recall, and archived to
+R2. On 2026-12-02 `launchctl print` on one LaunchAgent leaked one this way.
+
+Ask for what you need without the environment:
+  launchctl list <label>                        pid, last exit status, program
+  launchctl print <target> >/dev/null 2>&1      is it loaded (exit status)
+  launchctl print <target> | grep -q 'state = running'
+  launchctl print <target> | {LAUNCHD_FILTER}
+                                                state, runs, last exit code, with
+                                                the environment blocks dropped
+  launchctl getenv <NAME> | wc -c               is it set (0 means no)
+
+The NAME=value redactor does not work here: launchd prints NAME => value.
+To use a token in a command, read it from the secrets manager for that command
+alone (with-secret), not from launchd.""",
+    CONFIG: """\
+~/.codex/config.toml and its backups hold live tokens in plain text: a
+1Password template is materialized there. This output would land in the session
+transcript, which is persisted, ingested by Recall, and archived to R2. Between
+2026-11-06 and 2026-11-30 three reads of this file leaked one this way.
+
+Read the tracked template, which holds op:// references instead of values:
+  ~/.dotfiles/files/home/.codex/config.toml.opvault
+
+For something only the live file knows:
+  grep -c <pattern> ~/.codex/config.toml        is it there (-q and -l pass too)
+  python3 -c "import tomllib,pathlib; print(tomllib.loads((pathlib.Path.home()/'.codex/config.toml').read_text())['model'])"
+                                                one named value that is not a secret
+
+Make changes in the template, then materialize it. Writing the live file is
+not blocked. No text filter is accepted: a TOML value can span lines.""",
+}
+MESSAGES[GETENV] = MESSAGES[LAUNCHD]
+
+
+def deny(hit: Hit) -> None:
+    source, headline = hit
     lines = [
         f"Process-argv guard: BLOCKED ({headline}).",
         "",
-        "Local dev servers pass secrets as argv (wrangler pages dev --binding KEY=value).",
-        "This output would land in the session transcript, which is persisted,",
-        "ingested by Recall, and archived to R2. On 2026-10-07 `pgrep -fl` leaked",
-        "about seven live credentials this way, in two sessions.",
-        "",
-        "Check for a process without printing its arguments:",
-        "  pgrep -f <pattern>               pids only",
-        "  pgrep -f <pattern> | wc -l       a count",
-        "  ps -o pid=,comm= -p <pid>        pid and executable name",
-        "  ps -axc                          every process, names only (macOS)",
-        "",
-        "If the arguments really must be seen, pipe them through the redactor as a",
-        "later stage of the same pipeline:",
-        f"  ... | {REDACTOR}",
-        "It blanks every NAME=value. A secret passed as a separate argument",
-        "(--token abc) is not covered.",
+        MESSAGES[source],
         "",
         f"Override once confirmed safe: touch {OVERRIDE_FILE}",
     ]
@@ -468,6 +867,21 @@ def check(payload: dict) -> None:
         tool_input = {"code": tool_input}  # Codex freeform `exec` may send its source bare
     if not isinstance(tool_input, dict):
         return
+    scope = Scope(payload.get("cwd"))
+    if tool in ("Read", "Grep"):
+        path = tool_input.get("file_path" if tool == "Read" else "path")
+        folder = False
+        if tool == "Grep":
+            if tool_input.get("output_mode") != "content":
+                return  # names or counts
+            path = path or "."
+            filters = [[v] if isinstance(v, str) and v else []
+                       for v in (tool_input.get("glob"), tool_input.get("type"))]
+            folder = covers_config(*filters)
+        if isinstance(path, str) and (scope.is_live_config(path)
+                                      or (folder and scope.is_codex_folder(path))):
+            deny((CONFIG, f"{tool} on the live Codex config"))
+        return
     if tool == "Bash":
         command = tool_input.get("command")
         commands = [command] if isinstance(command, str) else []
@@ -477,7 +891,7 @@ def check(payload: dict) -> None:
     else:
         return
     for command in commands:
-        hit = analyze(command)
+        hit = analyze(command, 0, scope)
         if hit:
             deny(hit)
 
