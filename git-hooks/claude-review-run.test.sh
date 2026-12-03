@@ -212,7 +212,7 @@ if [ -e "$TMP/called" ]; then
 else
   echo "  FAIL  a relative path to an allowed repo runs"; fail=$((fail+1))
 fi
-printf '%s/*\n!github.com/client/*\n' "$TMP" > "$CLAUDE_REVIEW_ALLOW"
+printf '%s/*\nwork-alias/mine/*\n!github.com/client/*\n' "$TMP" > "$CLAUDE_REVIEW_ALLOW"
 for url in git@work-alias:client/app.git git@github.com-work:client/app.git ssh://git@work.github.com/client/app.git; do
   git -C "$TMP/other" remote set-url origin "$url"
   if bash "$RUNNER" --allowed "$TMP/other" 2>/dev/null; then
@@ -221,12 +221,14 @@ for url in git@work-alias:client/app.git git@github.com-work:client/app.git ssh:
     echo "  PASS  an ssh alias cannot hide a denied host"; pass=$((pass+1))
   fi
 done
-git -C "$TMP/other" remote set-url origin git@github.com:mine/app.git
-if bash "$RUNNER" --allowed "$TMP/other" 2>/dev/null; then
-  echo "  PASS  an ssh host the list names is checked normally"; pass=$((pass+1))
-else
-  echo "  FAIL  an ssh host the list names is checked normally"; fail=$((fail+1))
-fi
+for url in git@github.com:mine/app.git git@work-alias:mine/app.git; do
+  git -C "$TMP/other" remote set-url origin "$url"
+  if bash "$RUNNER" --allowed "$TMP/other" 2>/dev/null; then
+    echo "  PASS  an ssh remote the list can check is allowed"; pass=$((pass+1))
+  else
+    echo "  FAIL  an ssh remote the list can check is allowed: $url"; fail=$((fail+1))
+  fi
+done
 git -C "$TMP/other" remote set-url origin https://github.com/owner/ok.git
 ln -s "$TMP" "$TMP/alias"
 for deny in "$TMP/alias/other" "$TMP/alias/oth*" "$TMP/alias/*" "$(printf %s "$TMP/OTHER")"; do

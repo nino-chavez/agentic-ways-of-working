@@ -102,17 +102,19 @@ try:
         if not (p.startswith('/') or re.fullmatch(r'[\w.*?-]+/[\w.*?-]+/[\w.*?-]+', p)) or p.lower().endswith('.git') or re.search(r'\s#', p):
             print(f'claude-review: not a path or host/owner/repo pattern: {p!r}', file=sys.stderr)
             raise ValueError()
-    remotes, ssh_hosts = [], set()
+    remotes, ssh_remotes = [], set()
     for name in git('remote').splitlines():
         for kind in ([], ['--push']):
             urls = git('remote', 'get-url', '--all', *kind, name).splitlines()
             if not urls:
                 raise ValueError()
             remotes.extend(normalize(url) for url in urls)
-            ssh_hosts.update(normalize(url).split('/')[0] for url in urls
-                             if '://' not in url or url.lower().startswith('ssh:'))
+            ssh_remotes.update(normalize(url) for url in urls
+                               if '://' not in url or url.lower().startswith('ssh:'))
     def matches(pattern, value):
         return value is not None and fnmatch.fnmatchcase(value, pattern)
+    def remote_allowed(r):
+        return any(not deny and not p.startswith('/') and matches(p.lower(), r) for deny, p in patterns)
     path_allow = any(not deny and p.startswith('/') and matches(p, main) for deny, p in patterns)
     def spellings(pattern):
         # A deny typed through a symlink must still deny, so resolve the part before any glob.
@@ -125,13 +127,12 @@ try:
                     for deny, p in patterns for q in spellings(p) for place in places)
     remote_deny = any(deny and not p.startswith('/') and matches(p.lower(), r) for deny, p in patterns for r in remotes)
     # An ssh host can be an alias from ~/.ssh/config (`git@github.com-work:owner/repo`), and
-    # nothing in its spelling says so. A deny for a named host can only be checked against a
-    # host the list itself spells out, so any other ssh host counts as denied.
-    hosts = [(deny, p.lower().split('/')[0]) for deny, p in patterns if not p.startswith('/')]
-    named = {h for _, h in hosts if not re.search(r'[*?]', h)}
-    if any(deny and h != '*' for deny, h in hosts) and any(ssh_hosts - named):
+    # nothing in its spelling says so. So once a deny names a host, an ssh remote on any
+    # other host needs an allow line that matches that remote itself, not just its folder.
+    denied_hosts = {p.lower().split('/')[0] for deny, p in patterns if deny and not p.startswith('/')} - {'*'}
+    if denied_hosts and any(r.split('/')[0] not in denied_hosts and not remote_allowed(r) for r in ssh_remotes):
         remote_deny = True
-    all_allowed = bool(remotes) and all(any(not deny and not p.startswith('/') and matches(p.lower(), r) for deny, p in patterns) for r in remotes)
+    all_allowed = bool(remotes) and all(remote_allowed(r) for r in remotes)
     if path_deny or remote_deny or not (path_allow or all_allowed):
         raise ValueError()
 except (OSError, UnicodeError, ValueError, subprocess.SubprocessError):
