@@ -96,8 +96,8 @@ def unchanged_stub(content) -> bool:
     """True for the harness reply that carries no file content."""
     if not isinstance(content, str):
         return False
-    text = content.strip().lower()
-    return "has not been modified since" in text or "hasn't been modified since" in text
+    # Anchored: a file that merely mentions the phrase is real content.
+    return content.strip().lower().startswith("wasted call") and "file unchanged since" in content[:200].lower()
 
 
 def agent_context(rec, msg, sid):

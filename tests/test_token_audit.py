@@ -84,7 +84,7 @@ class TokenAuditTests(unittest.TestCase):
     def test_unchanged_stub_is_reported_separately(self):
         out = self.run_audit([
             read_use("one"), read_result("one", "same"),
-            read_use("two"), read_result("two", "File has not been modified since your last read."),
+            read_use("two"), read_result("two", "Wasted call — file unchanged since your last Read. Refer to that earlier tool_result instead."),
         ])
         self.assertIn("redundant re-reads: 0", out)
         self.assertIn("unchanged-result stubs: 1", out)
