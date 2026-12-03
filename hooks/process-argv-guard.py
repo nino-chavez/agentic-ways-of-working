@@ -140,7 +140,7 @@ LAUNCHCTL_LEAKS = {
     "procinfo": "launchctl procinfo prints a process's arguments and environment",
 }
 
-GREPS = {"grep", "egrep", "fgrep", "zgrep", "rg", "ag", "ack"}
+GREPS = {"grep", "egrep", "fgrep", "zgrep", "ugrep", "ug", "rg", "ag", "ack"}
 # Commands that print the contents of a file they are given. A blocklist, unlike
 # ps above: a path argument is usually a write or a name (cp, chmod, stat,
 # op inject -o, render-home.py), and denying those would break dotfiles-sync.
@@ -409,38 +409,53 @@ class Scope:
         return self.codex in self.paths(word)
 
 
+# The live file and the backup names seen beside it: same tokens, and a filter on
+# `config.toml` or on the toml type leaves the backups in.
+CONFIG_NAMES = ("config.toml", "config.toml.bak.20260822-073812", "config.toml.pre-fix-20260822")
+
+
 def covers_config(globs: list[str], types: list[str]) -> bool:
-    """Whether a folder search with these name filters still opens config.toml.
-    A leading `!` leaves names out."""
-    def matches(glob: str) -> bool:
+    """Whether a folder search with these name filters still opens the live
+    config or a backup of it. A leading `!` leaves names out."""
+    def matches(glob: str, name: str) -> bool:
         group = re.search(r"\{([^{}]*)\}", glob)
         if group:
-            return any(matches(glob[:group.start()] + part + glob[group.end():])
+            return any(matches(glob[:group.start()] + part + glob[group.end():], name)
                        for part in group.group(1).split(","))
-        return fnmatch.fnmatch("config.toml", re.sub(r"^/|^(\*\*/)+", "", glob))
+        return fnmatch.fnmatch(name, re.sub(r"^/|^(\*\*/)+", "", glob))
 
     wanted = [g for g in globs if not g.startswith("!")]
     if wanted:
-        return any(matches(g) for g in wanted)
-    if any(matches(g[1:]) for g in globs) or "!toml" in types:
+        return any(matches(g, name) for g in wanted for name in CONFIG_NAMES)
+    if all(any(matches(g[1:], name) for g in globs) for name in CONFIG_NAMES):
         return False
     chosen = [t for t in types if not t.startswith("!")]
     return not chosen or bool({"toml", "all"} & set(chosen))
 
 
-# Long options that take a separate value, and what the value is.
+# Long options that take a separate value, and what the value is. An unknown one
+# would make its value look like the pattern, and the pattern like a path.
 GREP_LONG_VALUES = {
     "--regexp": "pattern", "--file": "pattern",
     "--include": "glob", "--glob": "glob", "--iglob": "glob", "--exclude": "!glob",
     "--type": "type", "--type-not": "!type",
-    **dict.fromkeys(("--exclude-dir", "--max-count", "--max-depth", "--max-columns", "--context",
-                     "--after-context", "--before-context", "--replace", "--sort", "--threads"), ""),
+    **dict.fromkeys((
+        "--after-context", "--before-context", "--context", "--max-count",
+        "--binary-files", "--devices", "--directories", "--exclude-dir", "--exclude-from", "--label",
+    ), ""),
 }
+RG_LONG_VALUES = GREP_LONG_VALUES | dict.fromkeys((  # from `rg --help`
+    "--color", "--colors", "--context-separator", "--dfa-size-limit", "--encoding", "--engine",
+    "--field-context-separator", "--field-match-separator", "--generate", "--hostname-bin",
+    "--hyperlink-format", "--ignore-file", "--max-columns", "--max-depth", "--max-filesize",
+    "--path-separator", "--pre", "--pre-glob", "--regex-size-limit", "--replace", "--sort",
+    "--sortr", "--threads", "--type-add", "--type-clear"), "")
 
 
 def grep_args(name: str, args: list[str]) -> tuple[bool, bool, list[str]]:
-    """(prints no matching text, a folder search that opens config.toml, file operands)"""
+    """(prints no matching text, a folder search that opens the config, file operands)"""
     takes_value = GREP_VALUE_OPTS.get(name, GREP_VALUE_OPTS_DEFAULT)
+    long_values = RG_LONG_VALUES if name == "rg" else GREP_LONG_VALUES
     # ripgrep's -L is --follow: it still prints matching lines.
     silent_opts = "cql" if name == "rg" else "cqlL"
     silent = has_pattern = False
@@ -470,8 +485,8 @@ def grep_args(name: str, args: list[str]) -> tuple[bool, bool, list[str]]:
             silent |= opt in ("--count", "--quiet", "--silent", "--files-with-matches",
                               "--files-without-match", "--files")
             recursive |= opt in ("--recursive", "--dereference-recursive")
-            if opt in GREP_LONG_VALUES:
-                value(GREP_LONG_VALUES[opt], text if eq else following)
+            if opt in long_values:
+                value(long_values[opt], text if eq else following)
                 i += 0 if eq else 1
         elif a.startswith("-") and len(a) > 1:
             for j, ch in enumerate(a[1:], 1):

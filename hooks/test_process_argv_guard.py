@@ -274,9 +274,17 @@ DENY_CONFIG = [
     "grep -rn -A4 --include='*.toml' recall ~/.codex",
     "grep -rn --exclude='*.jsonl' recall ~/.codex",
     "grep -rn --exclude-dir sessions recall ~/.codex",
+    # a filter that leaves out config.toml but not its backups (review of 0a28ecb)
+    "grep -rn recall ~/.codex --exclude=config.toml",
+    "rg -g '!config.toml' recall ~/.codex",
+    "rg --type-not toml recall ~/.codex",
+    "rg -g '*.bak*' recall ~/.codex",
     # no path means the current directory
     "cd ~/.codex && rg recall",
     "cd ~/.codex && grep -rn recall",
+    "cd ~/.codex && rg --color never recall",
+    "cd ~/.codex && rg --max-filesize 1M recall",
+    "cd ~/.codex && grep --color -rn recall",
     # -L is --follow in ripgrep, not a list of names
     f"rg -L recall {CONFIG}",
     # its copies hold the same tokens
@@ -353,11 +361,10 @@ ALLOW_CONFIG = [
     "cat ~/.codex/*.md",
     "grep -rn recall ~/.codex/sessions",
     "grep -rn recall ~/.codex --include='*.md'",
-    "grep -rn recall ~/.codex --exclude=config.toml",
+    "grep -rn recall ~/.codex --exclude='config.toml*'",
     "rg -g '*.md' recall ~/.codex",
     "rg -g '!config.toml*' recall ~/.codex",
     "rg -t md recall ~/.codex",
-    "rg --type-not toml recall ~/.codex",
     "rg --files ~/.codex",
     f"grep -L recall {CONFIG}",
     "cd ~/.codex && ls | grep recall",
@@ -478,6 +485,8 @@ class ProcessArgvGuard(unittest.TestCase):
         folder = os.path.dirname(live)
         self.assertEqual(tool("Grep", pattern="x", path=folder, output_mode="content", glob="*.toml"), "deny")
         self.assertEqual(tool("Grep", pattern="x", path=folder, output_mode="content", glob="*.md"), "allow")
+        for glob in ("!config.toml", "*.bak*"):
+            self.assertEqual(tool("Grep", pattern="x", path=folder, output_mode="content", glob=glob), "deny")
         self.assertEqual(tool("Grep", pattern="x", path=folder, output_mode="content", type="toml"), "deny")
         self.assertEqual(tool("Grep", pattern="x", path=folder, output_mode="content", type="md"), "allow")
         no_path = {"tool_name": "Grep", "tool_input": {"pattern": "x", "output_mode": "content"}}
