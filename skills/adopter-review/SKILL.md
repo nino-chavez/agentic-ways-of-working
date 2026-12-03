@@ -40,14 +40,31 @@ A clean report from a reviewer that read four files is not a clean repository.
 ## Test the reviewer before trusting a clean result
 
 Run it on a repository whose faults you already know and have not told it about, at the commit
-before they were fixed. Count what it finds unaided. Repeat when the prompt or the model changes.
-A prompt tuned on one repository's faults is only proven on that repository.
+before they were fixed. Count what it finds unaided. Run a plain three-sentence ask beside it, on the
+same model with the same files, at least twice each: if the long prompt does not find more, it has not
+earned its length. Repeat when the prompt or the model changes.
 
-The first test of this prompt, on 2026-12-03, was on this repository before a set of outside review
-comments was fixed. It found seven of the ten points and three faults the outside review had not
-raised. It missed a commit guard that passed when its word list was absent, guards that failed
-without a log, and a token figure that read like money. That score flatters it: the prompt was
-written by someone who had read the comments, and its server example is one of them.
+This prompt was tested that way on 2026-12-03, with one model reading files and another scoring.
+Each cell shows run 1 and run 2. The first version ran only once on the seven projects.
+
+| | Plain ask | This prompt | Its first version |
+|---|---|---|---|
+| Seven projects, 62 known faults, fully found | 17, 15 | 15, 18 | 10 |
+| Claims to check | about 145 | 94, 102 | 71 |
+| New claims checked false, of 35 | 1 to 3 | 1, 0 | 0 |
+| List price per review | about $0.50 | about $0.90 | about $0.75 |
+| One installable tool, 20 known faults, fully found | 4, 2 | 4, 3 | 3, 3 |
+
+What that supports:
+
+- **It ties with a plain ask on what it finds.** The gap between prompts is no bigger than the gap
+  between two runs of the same one. Its advantage is fewer claims to check, in a fixed format a script
+  can read. For a one-off, send the plain ask and then your own question: "You are a red team
+  reviewer. You review and report findings inline. You do not edit anything."
+- **One review misses most known faults**, whichever prompt you use. Run it twice, or with two models,
+  when the answer matters.
+- **A cap on findings may cost findings.** The first version said "three real findings beat ten" and
+  found the fewest. That line is gone, along with other changes, so this is a guess and not a result.
 
 ## Across many repositories
 
