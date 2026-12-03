@@ -187,5 +187,16 @@ expect_pass "an opted-in repo without the guard installed is not blocked"
 printf '%s' "$OUT" | grep -q 'not installed' && pass "and says the guard is not installed" \
   || fail "the missing guard was not reported"
 
+printf 'require-markers: yes\n' >> "$R/.public-content-guard"
+g git -C "$R" add .public-content-guard
+if OUT="$(g git -C "$R" commit -q -m "a marker-required repo without the guard installed" 2>&1)"; then
+  fail "a marker-required repo without the guard installed is blocked"
+else
+  pass "a marker-required repo without the guard installed is blocked"
+fi
+tidy
+printf '%s' "$OUT" | grep -q 'requires markers' && pass "and says how to install the guard" \
+  || fail "the required missing guard was not reported"
+
 echo
 [ "$fails" -eq 0 ] && echo "all passed" || { echo "$fails failed"; exit 1; }

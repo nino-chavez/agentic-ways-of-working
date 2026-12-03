@@ -16,6 +16,7 @@ is data, never code. It may hold:
 
     allow: some phrase         this phrase is fine here, such as a public handle
     allow-path: docs/old/*     skip paths matching this glob, name and contents
+    require-markers: yes       block staged commits without a marker list
 
 An allowed phrase lets through only a marker that sits wholly inside it. With
 `allow: acme widgets labs`, the marker `acme widgets` passes in "acme-widgets-labs"
@@ -34,8 +35,10 @@ commit messages under --range.
 
 Exit 0 means clean, 1 means a marker was found, 2 means the scan could not
 run. With no marker file there is nothing to check: --staged says so and exits
-0, so a contributor who has no list is not blocked. --tree and --range exit 2
-in that case, and --require-markers makes --staged do the same.
+0, so a contributor who has no list is not blocked. A tracked
+`require-markers: yes` line makes --staged exit 2 instead. Unknown values also
+require markers. --tree and --range exit 2 in that case, and --require-markers
+makes --staged do the same.
 
 Limits, stated plainly: it finds only the markers you listed, spelled as you
 listed them, so `acmewidgets` needs its own line. Words are ASCII letters and
@@ -80,14 +83,33 @@ def phrases(lines, prefix=""):
     return sorted(out)
 
 
-def rules(top):
-    """(allowed phrases, allowed path globs) from the repo's opt-in file."""
+def config_lines(top, staged=False):
+    """The opt-in data, from the staged version while scanning staged content."""
     f = Path(top) / OPT_IN
+    if staged:
+        try:
+            return git("show", f":{OPT_IN}").splitlines()
+        except RuntimeError:
+            return []
     if not f.is_file():
-        return [], []
-    lines = f.read_text(errors="replace").splitlines()
+        return []
+    return f.read_text(errors="replace").splitlines()
+
+
+def rules(top, staged=False):
+    """(allowed phrases, allowed path globs) from the repo's opt-in file."""
+    lines = config_lines(top, staged)
     globs = [l.split("#", 1)[0].strip()[len("allow-path:"):].strip() for l in lines if l.strip().startswith("allow-path:")]
     return phrases(lines, "allow:"), [g for g in globs if g]
+
+
+def requires_markers(top, staged=False):
+    """Whether the repo requires a local marker list for staged commits."""
+    for line in config_lines(top, staged):
+        text = line.split("#", 1)[0].strip()
+        if text.startswith("require-markers:"):
+            return text[len("require-markers:"):].strip().lower() != "no"
+    return False
 
 
 def spans(ws, phrase):
@@ -234,18 +256,21 @@ def main(argv=None):
     if args.self_test:
         return self_test()
 
-    mf = marker_file()
-    lenient = args.staged and not args.require_markers
     try:
+        top = git("rev-parse", "--show-toplevel").strip()
+        require = args.require_markers or (args.staged and requires_markers(top, staged=True))
+        mf = marker_file()
+        lenient = args.staged and not require
         if not mf.is_file():
-            print(f"public-content-guard: no marker list at {mf}; nothing checked.", file=sys.stderr)
+            print(f"public-content-guard: no marker list at {mf}; "
+                  "create it with one marker per line, or set PUBLIC_CONTENT_MARKERS.", file=sys.stderr)
             return 0 if lenient else 2
         markers = phrases(mf.read_text(errors="replace").split("\n"))
         if not markers:
-            print(f"public-content-guard: {mf} lists no markers; nothing checked.", file=sys.stderr)
+            print(f"public-content-guard: {mf} lists no markers; "
+                  "add one marker per line, or set PUBLIC_CONTENT_MARKERS.", file=sys.stderr)
             return 0 if lenient else 2
-        top = git("rev-parse", "--show-toplevel").strip()
-        allow, globs = rules(top)
+        allow, globs = rules(top, staged=args.staged)
         if args.staged:
             hits = scan_staged(markers, allow, globs)
         elif args.tree:

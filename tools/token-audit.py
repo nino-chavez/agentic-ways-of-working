@@ -36,11 +36,22 @@ from __future__ import annotations
 
 import argparse
 import glob
+import hashlib
 import json
 import os
 import re
 import time
 from collections import defaultdict
+
+
+# Input-price assumptions. Change these values if the provider changes its
+# published pricing. The report excludes output tokens and prints no dollars.
+INPUT_PRICE_UNITS = {
+    "fresh input": 1.0,
+    "cache write (5 minute)": 1.25,
+    "cache write (1 hour)": 2.0,
+    "cache read": 0.1,
+}
 
 
 def content_len(c) -> int:
@@ -64,6 +75,52 @@ def content_len(c) -> int:
     return len(str(c))
 
 
+def result_hash(content) -> str:
+    """A stable result fingerprint; images use their source data, not metadata."""
+    h = hashlib.sha256()
+    if isinstance(content, list):
+        for block in content:
+            if isinstance(block, dict) and block.get("type") == "image":
+                source = block.get("source") or {}
+                data = source.get("data", block.get("data", "")) if isinstance(source, dict) else ""
+                h.update(b"image\0")
+                h.update(str(data).encode("utf-8", "replace"))
+            else:
+                h.update(json.dumps(block, sort_keys=True, ensure_ascii=False).encode("utf-8", "replace"))
+    else:
+        h.update(str(content).encode("utf-8", "replace"))
+    return h.hexdigest()
+
+
+def unchanged_stub(content) -> bool:
+    """True for the harness reply that carries no file content."""
+    if not isinstance(content, str):
+        return False
+    # Anchored: a file that merely mentions the phrase is real content.
+    return content.strip().lower().startswith("wasted call") and "file unchanged since" in content[:200].lower()
+
+
+def agent_context(rec, msg, sid):
+    """Keep sidechain reads out of the parent agent's read history."""
+    agent_id = rec.get("agentId") or msg.get("agentId")
+    sidechain = rec.get("isSidechain") or msg.get("isSidechain")
+    if agent_id:
+        return sid, f"agent:{agent_id}"
+    if sidechain:
+        return sid, "sidechain"
+    return sid, "primary"
+
+
+def cache_creation_tokens(usage_record):
+    """Return 5-minute and 1-hour cache writes, using old logs as 5-minute."""
+    creation = usage_record.get("cache_creation")
+    if isinstance(creation, dict):
+        five = creation.get("ephemeral_5m_input_tokens", creation.get("5m_input_tokens", 0)) or 0
+        hour = creation.get("ephemeral_1h_input_tokens", creation.get("1h_input_tokens", 0)) or 0
+        return five, hour
+    return usage_record.get("cache_creation_input_tokens") or 0, 0
+
+
 def pct(sizes: list[int], p: float) -> int:
     if not sizes:
         return 0
@@ -83,6 +140,7 @@ def main() -> None:
              if os.path.getmtime(f) > cutoff]
 
     usage = defaultdict(int)
+    counted_calls = set()
     model_usage = defaultdict(lambda: defaultdict(int))
     tool_stats = defaultdict(lambda: {"count": 0, "chars": 0, "sizes": []})
     tool_input_chars = defaultdict(int)
@@ -92,6 +150,8 @@ def main() -> None:
     ext_stats = defaultdict(lambda: [0, 0])
     file_stats = defaultdict(lambda: [0, 0])
     session_file_reads = defaultdict(int)
+    last_read_results = {}
+    redundant_reads = redundant_chars = unchanged_stubs = 0
     bounded_chars = unbounded_chars = 0
     id2name, id2read = {}, {}
     sessions = set()
@@ -120,25 +180,38 @@ def main() -> None:
                 msg = rec.get("message")
                 if not isinstance(msg, dict):
                     continue
+                context = agent_context(rec, msg, sid)
                 t = rec.get("type")
 
                 if t == "assistant":
-                    u = msg.get("usage") or {}
+                    # One API call is logged once per content block, each line with the
+                    # call's full usage. Count a call once (measured: 2.7x too high).
+                    call = msg.get("id")
+                    u = {} if call in counted_calls else msg.get("usage") or {}
+                    if call:
+                        counted_calls.add(call)
                     mdl = msg.get("model", "?")
-                    for k in ("input_tokens", "output_tokens",
-                              "cache_creation_input_tokens", "cache_read_input_tokens"):
+                    for k in ("input_tokens", "output_tokens", "cache_read_input_tokens"):
                         v = u.get(k) or 0
                         usage[k] += v
                         model_usage[mdl][k] += v
+                    five_minute, one_hour = cache_creation_tokens(u)
+                    usage["cache_creation_input_tokens"] += five_minute + one_hour
+                    usage["cache_creation_5m_input_tokens"] += five_minute
+                    usage["cache_creation_1h_input_tokens"] += one_hour
+                    model_usage[mdl]["cache_creation_input_tokens"] += five_minute + one_hour
                     for b in msg.get("content") or []:
                         if isinstance(b, dict) and b.get("type") == "tool_use":
                             name = b.get("name", "?")
-                            id2name[b.get("id")] = name
+                            id2name[(context, b.get("id"))] = name
                             inp = b.get("input") or {}
                             tool_input_chars[name] += len(json.dumps(inp))
                             if name == "Read":
                                 path = inp.get("file_path", "?")
-                                id2read[b.get("id")] = (path, "limit" in inp or "offset" in inp)
+                                read_range = (inp.get("offset"), inp.get("limit"))
+                                id2read[(context, b.get("id"))] = (path, read_range, "limit" in inp or "offset" in inp)
+                                # Keep the legacy repeat counter session-wide. Only the
+                                # unchanged-content counter separates agent contexts.
                                 session_file_reads[(sid, path)] += 1
 
                 elif t == "user":
@@ -149,7 +222,7 @@ def main() -> None:
                         if not (isinstance(b, dict) and b.get("type") == "tool_result"):
                             continue
                         tid = b.get("tool_use_id")
-                        name = id2name.get(tid, "?unknown")
+                        name = id2name.get((context, tid), "?unknown")
                         sz = content_len(b.get("content"))
                         s = tool_stats[name]
                         s["count"] += 1
@@ -163,8 +236,9 @@ def main() -> None:
                             txt = bc if isinstance(bc, str) else json.dumps(bc)[:20000]
                             key = "html_like" if re.search(r"<(div|span|script|nav|href=|class=)", txt) else "clean"
                             webfetch[key] += 1
-                        if tid in id2read:
-                            path, bounded = id2read[tid]
+                        read = id2read.get((context, tid))
+                        if read:
+                            path, read_range, bounded = read
                             ext = os.path.splitext(path)[1].lower() or "(none)"
                             ext_stats[ext][0] += 1
                             ext_stats[ext][1] += sz
@@ -174,6 +248,17 @@ def main() -> None:
                                 bounded_chars += sz
                             else:
                                 unbounded_chars += sz
+                            if b.get("is_error") or b.get("isError"):
+                                continue
+                            if unchanged_stub(bc):
+                                unchanged_stubs += 1
+                                continue
+                            result_key = (context, path, read_range)
+                            fingerprint = result_hash(bc)
+                            if last_read_results.get(result_key) == fingerprint:
+                                redundant_reads += 1
+                                redundant_chars += sz
+                            last_read_results[result_key] = fingerprint
 
     print(f"files={len(files)} sessions={len(sessions)} window={args.days}d\n")
 
@@ -183,7 +268,17 @@ def main() -> None:
     written = usage["input_tokens"] + usage["cache_creation_input_tokens"]
     if written:
         print(f"  {'REPLAY MULTIPLIER':32s} {usage['cache_read_input_tokens'] / written:>15.1f}x  "
-              "(each context token re-read this many times on average)")
+              "(cache-read tokens / tokens written; not a cost ratio)")
+    input_cost = (usage["input_tokens"] * INPUT_PRICE_UNITS["fresh input"]
+                  + usage["cache_creation_5m_input_tokens"] * INPUT_PRICE_UNITS["cache write (5 minute)"]
+                  + usage["cache_creation_1h_input_tokens"] * INPUT_PRICE_UNITS["cache write (1 hour)"]
+                  + usage["cache_read_input_tokens"] * INPUT_PRICE_UNITS["cache read"])
+    print(f"  {'input cost in fresh-input units':32s} {input_cost:>15,.1f}  "
+          "(output excluded; assumptions: fresh x1, write 5m x1.25, write 1h x2, read x0.1)")
+    reads_cost = usage["cache_read_input_tokens"] * INPUT_PRICE_UNITS["cache read"]
+    if input_cost > reads_cost:
+        print(f"  {'INPUT COST MULTIPLIER':32s} {input_cost / (input_cost - reads_cost):>15.1f}x  "
+              "(all input cost / cost of sending each token once; this one is about money)")
 
     print("\n== per-model (caches are per-model) ==")
     for mdl, u in sorted(model_usage.items(), key=lambda x: -sum(x[1].values())):
@@ -215,10 +310,14 @@ def main() -> None:
 
     rr = [v for v in session_file_reads.values() if v > 1]
     total_reads = sum(session_file_reads.values())
-    wasted = sum(v - 1 for v in rr)
-    print("\n== Read: redundant re-reads (same file, same session) ==")
-    print(f"  total reads: {total_reads:,}; redundant: {wasted:,} "
-          f"({wasted / max(total_reads, 1) * 100:.0f}%)")
+    repeats = sum(v - 1 for v in rr)
+    read_payload_chars = sum(v[1] for v in file_stats.values())
+    print("\n== Read: repeat and redundant re-reads ==")
+    print(f"  repeat reads of a path: {repeats:,} ({repeats / max(total_reads, 1) * 100:.0f}% of Read calls; old measure)")
+    print(f"  redundant re-reads: {redundant_reads:,} ({redundant_reads / max(total_reads, 1) * 100:.0f}% of Read calls; same agent context, path, range, and content)")
+    print(f"  Read payload characters carried by redundant re-reads: {redundant_chars:,} "
+          f"({redundant_chars / max(read_payload_chars, 1) * 100:.1f}%)")
+    print(f"  unchanged-result stubs: {unchanged_stubs:,} (not counted as redundant reads)")
     for (sid, path), n in sorted(session_file_reads.items(), key=lambda x: -x[1])[:8]:
         print(f"  {n:>4}x  {path}  [session {str(sid)[:8]}]")
 

@@ -110,6 +110,24 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(self.guard("--tree", env=env)[0], 2)
         self.assertEqual(self.guard("--range", "HEAD~0..HEAD", env=env)[0], 2)
 
+    def test_opt_in_can_require_a_marker_list_for_staged_changes(self):
+        self.commit("require markers", {".public-content-guard": "require-markers: yes\n"})
+        env = {**self.env, "PUBLIC_CONTENT_MARKERS": str(self.root / "absent.txt")}
+        code, out = self.guard("--staged", env=env)
+        self.assertEqual(code, 2)
+        self.assertIn("create it with one marker per line", out)
+
+    def test_unknown_marker_requirement_also_blocks_without_a_list(self):
+        self.commit("require markers", {".public-content-guard": "require-markers: later\n"})
+        env = {**self.env, "PUBLIC_CONTENT_MARKERS": str(self.root / "absent.txt")}
+        self.assertEqual(self.guard("--staged", env=env)[0], 2)
+
+    def test_marker_requirement_rejects_an_empty_list(self):
+        self.commit("require markers", {".public-content-guard": "require-markers: yes\n"})
+        empty = self.root / "empty.txt"
+        empty.write_text("# no markers yet\n")
+        self.assertEqual(self.guard("--staged", env={**self.env, "PUBLIC_CONTENT_MARKERS": str(empty)})[0], 2)
+
     def test_a_removed_dash_line_and_an_added_plus_line_are_content(self):
         self.commit("sql", {"q.sql": "select 1;\n-- old note\n"})
         (self.repo / "q.sql").write_text("select 1;\n++ acme widgets\n")
