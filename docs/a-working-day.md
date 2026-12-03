@@ -83,7 +83,8 @@ Small scripts run before the agent acts and can refuse the action.
   oversized image and hands back a smaller copy. A retry is allowed.
 - [`process-argv-guard.py`](../hooks/process-argv-guard.py) refuses to print
   another process's command line, launchd's environment, or the live Codex
-  config. Each can hold a secret.
+  config, each of which can hold a secret, and a value read from 1Password or
+  the Keychain. Capturing that value or handing it to a command passes.
 - Three reapers clean up what sessions leave behind: build output, connector
   processes, and dev servers.
 

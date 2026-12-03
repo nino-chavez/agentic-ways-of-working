@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Process-argv guard — deny commands that print other processes' argv, launchd's environment, or the live Codex config.
+"""Process-argv guard — deny commands that print other processes' argv, launchd's environment, the live Codex config, or a secret read from 1Password or the Keychain.
 
 Local dev servers take secrets as arguments: `wrangler pages dev ... --binding
 ANTHROPIC_API_KEY=...`. Any local user can read a process's argv, which is
@@ -17,6 +17,9 @@ that is already running; a hook can.
 Two more sources were added on 2026-12-02, after one live token was found in
 four transcripts (2026-11-06, 11-24, 11-30, 12-02): three reads of the live
 Codex config with `grep -A` or `sed`, and one `launchctl print`.
+
+Secret readers were added the same day, after two more leaks: a bare `with-secret`,
+and `with-secret ... 2>&1 >/dev/null | head`, which looked silent and was not.
 
 What is denied, per pipeline:
   pgrep  with -l / -a in any short-option cluster (-fl, -lf, -la), --list-full,
@@ -40,14 +43,34 @@ What is denied, per pipeline:
          (READERS below), by `grep -r` over ~/.codex, or by the Read and Grep
          tools. The file is a materialized 1Password template, so its header
          values are live. Commands that only write it or name it pass.
+  Secret readers, when the value would reach the session: `with-secret` without
+         --as; `op read`; `op inject` and `op document get` without -o; `op item
+         get` with --reveal, --fields or --format json; `op item create` and
+         `edit` with --format json, which print the item back; `mcp-op-headers`
+         and `mcp-auth-headers.py`; `security find-generic-password` and
+         `find-internet-password` with -w or -g.
 
-What makes a pipeline safe: a stage, the leaking one included, whose stdout
-goes to /dev/null, or a later stage that is `wc`, `grep -c`/`-q`, or the filter
-for that source. The filters differ because the formats do. REDACTOR blanks
+What makes a pipeline safe: a last stage whose stdout goes to /dev/null, or a
+later stage that is `wc`, `grep -c`/`-q`, or the filter for that source. Only the
+last stage, because the Bash tool runs zsh: `cmd >/dev/null | head` there sends
+the output to both (MULTIOS; the tests run it). The filters differ because the formats do. REDACTOR blanks
 NAME=value and nothing else: launchd prints `NAME => value` and the config has
 `Name = "value"`, and both come through it untouched (the tests run it). So
 launchd output needs LAUNCHD_FILTER, and the config has no filter: a TOML value
 can span lines. Output sent to a file is not safe; it is one `cat` away.
+
+Secret readers are judged by where the value goes, because using one is the
+normal case. These pass: captured in `$(...)` for an assignment, a comparison or
+a command that does not print its arguments; written to a file; read on stdin by
+a command that is not a text filter (wrangler, gh, python3, shasum); a field that
+holds no secret (PLAIN_FIELDS); item JSON through a jq program that prints names
+or lengths. `head -c 8` is denied: the start of a key is part of the key.
+
+Replayed on 2026-12-02 over 168,095 commands from transcripts since July:
+3,390 distinct ones name a secret reader and 59 of them are denied. 25 of the 59
+printed a value or the start of one. 34 were harmless: labelled jq strings, custom
+fields such as a site id, `{ ...; } > file`, and lengths counted with awk. Each
+has a form that passes. The /dev/null change denied nothing new.
 
 Parsing, not substring matching: commands are split with shlex after heredoc
 bodies are dropped, so a commit message, an echo, or a heredoc documenting the
@@ -62,7 +85,9 @@ Codex adapter runs this file with `check`.
 This is a guardrail against the reflexive check, not a sandbox: a python
 heredoc calling subprocess or opening the config, `ssh host ps aux`, a copy of
 the config under another name, a shell function that reads "$1", or a
-deliberately obfuscated command gets through.
+deliberately obfuscated command gets through. For secret readers, a variable is
+not followed (`K=$(op read x); echo "$K"`), nor is what an interpreter prints:
+2 of the 137 `op item get --format json | python3` commands in the replay leaked.
 
 Always deny, never deny-once: the measured failure is an agent that had the
 rule in context and ran the command anyway, so the retry must not pass. The
@@ -100,7 +125,7 @@ LAUNCHD_FILTER_CORE = "/=>/,/}/d"
 LAUNCHD_FILTER = f"sed '{LAUNCHD_FILTER_CORE}'"
 
 # What a leak prints; picks the filter that clears it and the message.
-ARGV, LAUNCHD, GETENV, CONFIG = "argv", "launchd", "launchd-value", "codex-config"
+ARGV, LAUNCHD, GETENV, CONFIG, SECRET = "argv", "launchd", "launchd-value", "codex-config", "secret"
 Hit = tuple[str, str]  # (source, headline)
 
 MAX_DEPTH = 4
@@ -111,7 +136,9 @@ SINGLE_QUOTED = re.compile(r"'[^']*'")
 # Stands in for a substitution that was cut out and analysed on its own: a
 # private-use character, which no path holds.
 CUT = "\ue000"
+HELD = "\ue001"  # the same, for a substitution whose output is a secret
 TO_DEV_NULL = "\0stdout-to-dev-null"  # a word no command line can hold
+TO_FILE = "\0stdout-to-file"  # counts for SECRET only, see secret_leak
 ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 PROC_PATH = re.compile(r"^<?/proc/[^/\s]+/(cmdline|environ)$")
 
@@ -252,7 +279,7 @@ def pipelines(command: str) -> list[list[list[str]]]:
     """Pipelines -> stages -> words. Redirection operators and their targets are
     dropped, except that an input redirection target stays as a `<path` word so
     a /proc read through `<` is still seen, and a stage whose stdout ends up at
-    /dev/null carries TO_DEV_NULL."""
+    /dev/null or in a file carries TO_DEV_NULL or TO_FILE."""
     lex = shlex.shlex(command, posix=True, punctuation_chars=OPS)
     lex.whitespace = " \t\r"
     lex.whitespace_split = True
@@ -281,9 +308,12 @@ def pipelines(command: str) -> list[list[list[str]]]:
                 # the descriptor, so `head -n 2 >/dev/null` is denied, not passed.
                 fd = cur.pop() if cur and re.fullmatch(r"\d", cur[-1]) and "&>" not in t else "1"
                 if fd == "1":  # the last redirection of stdout wins
-                    cur = [w for w in cur if w != TO_DEV_NULL]
+                    cur = [w for w in cur if w not in (TO_DEV_NULL, TO_FILE)]
                     if target == "/dev/null":
                         cur.append(TO_DEV_NULL)
+                    elif not (re.match(r"/dev/(std(out|err)|tty|fd/)", target) or CUT in target
+                              or (t.endswith("&") and re.fullmatch(r"\d+|-", target))):
+                        cur.append(TO_FILE)
             i += 2
             continue
         # A line break after `|` continues the pipeline. shlex merges an operator
@@ -314,6 +344,17 @@ def crude_pipelines(command: str) -> list[list[list[str]]]:
         if stages:
             out.append(stages)
     return out
+
+
+def parse(flat: str) -> list[list[list[str]]]:
+    try:
+        return pipelines(flat)
+    except ValueError:
+        stripped = re.sub(r"(?m)(^|\s)#.*$", r"\1", flat)
+        try:
+            return pipelines(stripped)
+        except ValueError:
+            return crude_pipelines(stripped)
 
 
 def unwrap(words: list[str]) -> list[str]:
@@ -638,9 +679,7 @@ def pgrep_leak(args: list[str]) -> str | None:
 
 
 def sanitizes(words: list[str], source: str) -> bool:
-    if TO_DEV_NULL in words:
-        return True
-    words = unwrap(words)
+    words = [w for w in unwrap(words) if w != TO_DEV_NULL]
     if not words:
         return False
     name = base(words[0])
@@ -683,19 +722,217 @@ def stage_leak(words: list[str], depth: int, scope: Scope, piped: bool) -> Hit |
             return GETENV, "launchctl getenv prints the value"
         headline = LAUNCHCTL_LEAKS.get(args[0]) if args else None
         return (LAUNCHD, headline) if headline else None
-    if name in SHELLS:
-        for a in args:
-            if a.startswith("<<<"):  # bash <<< 'ps aux'
-                return analyze(a[3:], depth + 1, scope)
-        for k, a in enumerate(args):
-            if a.startswith("-") and not a.startswith("--") and "c" in a[1:]:
-                if k + 1 < len(args):
-                    return analyze(args[k + 1], depth + 1, scope)
-                return None
-        return None
-    if name == "eval":
-        return analyze(" ".join(args), depth + 1, scope)
+    if name in SHELLS or name == "eval":
+        return analyze(nested_command(name, args), depth + 1, scope)
     return config_leak(name, args, scope, piped)
+
+
+def nested_command(name: str, args: list[str]) -> str:
+    """The command text a shell or `eval` is given in its arguments, or ""."""
+    if name == "eval":
+        return " ".join(args)
+    for a in args:
+        if a.startswith("<<<"):  # bash <<< 'ps aux'
+            return a[3:]
+    for k, a in enumerate(args):
+        if a.startswith("-") and not a.startswith("--") and "c" in a[1:]:
+            return args[k + 1] if k + 1 < len(args) else ""
+    return ""
+
+
+# --- commands that print a secret -------------------------------------------
+#
+# The sources above hold secrets among other things, so for them only a few
+# filters count as safe. A secret reader is run to use the value, hundreds of
+# times a month, so the question here is where its output goes.
+
+# What carries text on to its own output, whole or in part. Everything else that
+# reads a secret on stdin (wrangler, gh, python3, shasum) is taken to use it.
+PASSES_ON = READERS | {"echo", "printf", "print", "tee", "base32", "iconv", "vis"}
+PRINTS_ARGUMENTS = {"echo", "printf", "print"}
+OP_GLOBAL_VALUES = {"--account", "--config", "--encoding", "--format", "--session"}
+KEYCHAIN_READS = {"find-generic-password", "find-internet-password"}
+KEYCHAIN_VALUE_OPTS = set("acCdDGjlprst")
+# The fields of 1Password's API Credential template that hold no secret. Reading
+# one is the commonest use of a bare `op read`.
+PLAIN_FIELDS = {"notesPlain", "username", "type", "filename", "valid from", "validFrom", "expires", "hostname"}
+PLAIN = "\ue002"  # in a jq program, a select(...) that keeps plain fields only
+PLAIN_TEST = r"\s*\.(?:label|id)\s*==\s*\"([^\"]*)\"\s*"
+# Which kind of text it is: one value; a 1Password item as JSON; the item a write
+# prints back, of which a caller needs the id at most; or a password on stderr,
+# which neither `$(...)` nor `>/dev/null` keeps out of the session.
+VALUE, ITEM, WRITTEN, ON_STDERR = "value", "item", "written item", "stderr"
+
+
+def has_option(args: list[str], *names: str) -> bool:
+    return any(a == n or a.startswith(n + "=") for a in args for n in names)
+
+
+def op_leak(args: list[str]) -> tuple[str, str] | None:
+    command: list[str] = []
+    rest = iter(args)
+    for a in rest:
+        if a in OP_GLOBAL_VALUES:
+            next(rest, None)
+        elif not a.startswith("-"):
+            command.append(a)
+    if has_option(args, "--help", "-h"):
+        return None
+    to_file = has_option(args, "--out-file") or any(re.match(r"-[a-z]*o", a) for a in args)
+    if command[:1] == ["read"] and not to_file:
+        if command[1:] and command[1].rsplit("/", 1)[-1] in PLAIN_FIELDS:
+            return None
+        return "op read prints the value", VALUE
+    if command[:1] == ["inject"] and not to_file:
+        return "op inject without -o prints the filled-in template", VALUE
+    if command[:2] == ["document", "get"] and not to_file:
+        return "op document get prints the file", VALUE
+    if command[:1] == ["item"] and command[1:2] in (["get"], ["create"], ["edit"]):
+        # Concealed fields are concealed in the human-readable output only.
+        as_json = "--format=json" in args or any(
+            a == "--format" and b == "json" for a, b in zip(args, args[1:]))
+        what = f"op item {command[1]}"
+        fields = [b for a, b in zip(args, args[1:]) if a == "--fields"]
+        fields += [a.partition("=")[2] for a in args if a.startswith("--fields=")]
+        names = {re.sub(r"^label=", "", f.strip()) for value in fields for f in value.split(",")}
+        if names and names <= PLAIN_FIELDS:
+            return None
+        if as_json:
+            return f"{what} --format json prints every field value", ITEM if command[1] == "get" else WRITTEN
+        if names or has_option(args, "--reveal"):
+            return f"{what} with --reveal or --fields prints the value", VALUE
+    return None
+
+
+def secret_reader(name: str, args: list[str]) -> tuple[str, str] | None:
+    """(headline, kind) when this command prints a secret."""
+    if re.fullmatch(r"python[\d.]*", name):
+        while args and re.fullmatch(r"-[A-Za-bd-ln-z]+", args[0]):  # -u, -I, but not -c or -m
+            args = args[1:]
+        name, args = (base(args[0]), args[1:]) if args else ("", [])
+    if name == "with-secret":
+        own = args[:args.index("--")] if "--" in args else args
+        if own and "--as" not in own and "--help" not in own:
+            return "with-secret without --as prints the value", VALUE
+    elif name in ("op", "opw", "opw-agent"):
+        return op_leak(args)
+    elif name == "mcp-op-headers":
+        if any(not a.startswith("-") for a in args) and "--clear-cache" not in args and "--list" not in args:
+            return "mcp-op-headers prints the key", VALUE
+    elif name == "mcp-auth-headers.py":
+        if "--clear-cache" not in args:
+            return "mcp-auth-headers.py prints the key", VALUE
+    elif name == "security":
+        start = next((i for i, a in enumerate(args) if a in KEYCHAIN_READS), len(args))
+        rest = iter(args[start + 1:])
+        for a in rest:
+            for j, ch in enumerate(a[1:] if a.startswith("-") else ""):
+                if ch == "g":
+                    return "security -g prints the password on stderr; use -w", ON_STDERR
+                if ch == "w":
+                    return "security -w prints the password", VALUE
+                if ch in KEYCHAIN_VALUE_OPTS:
+                    if not a[j + 2:]:
+                        next(rest, None)
+                    break
+    return None
+
+
+def jq_prints_values(args: list[str]) -> bool:
+    """False when a jq program run on a 1Password item prints names, lengths or
+    plain fields only. What `select(...)` tests is not printed."""
+    program = next((a for a in args if not a.startswith("-")), ".")
+    while True:
+        start = re.search(r"\bselect\(", program)
+        if not start:
+            break
+        try:
+            end = after_paren(program, start.end())
+        except ValueError:
+            return True
+        test = program[start.end():end - 1]
+        plain = (re.fullmatch(f"{PLAIN_TEST}(?:or{PLAIN_TEST})*", test)
+                 and set(re.findall(PLAIN_TEST, test)) <= PLAIN_FIELDS)
+        program = program[:start.start()] + (PLAIN if plain else ".") + program[end:]
+    program = re.sub(PLAIN + r"\s*\|\s*\.value\b", '""', program).replace(PLAIN, ".")
+    program = re.sub(r'\.value\s*(//\s*"")?\s*\)?\s*\|\s*length\b', "", program)
+    if re.search(r"\bvalue\b", program):
+        return True
+    # The whole item or whole fields: nothing picks a name out of them.
+    program = re.sub(r"\bmap\(\s*\.\s*\)", ".", program)
+    program = re.sub(r"\|\s*\.\s*(?=$|[|,)}\]])", "", program)
+    return bool(re.search(r"(^|[\[({,:|])\s*(\.|\.?fields(\[\d*\])?\??)\s*($|[,)}\]])", program))
+
+
+def passes_on(words: list[str], kind: str) -> bool:
+    words = [w for w in unwrap(words) if w not in (TO_DEV_NULL, TO_FILE)]
+    if not words:
+        return True  # a bare xargs echoes
+    name = base(words[0])
+    if name in GREPS:
+        return not grep_args(name, words[1:])[0]
+    if name == "jq" and kind in (ITEM, WRITTEN):
+        return jq_prints_values(words[1:])
+    return name in PASSES_ON or (kind == WRITTEN and name != "wc")
+
+
+def secret_stage(words: list[str], depth: int) -> tuple[str, str] | None:
+    words = [w for w in unwrap(words) if w not in (TO_DEV_NULL, TO_FILE)]
+    if not words:
+        return None
+    name, args = base(words[0]), words[1:]
+    if name in SHELLS or name == "eval":
+        return secret_leak(nested_command(name, args), depth + 1)
+    held = [a for a in args if HELD in a]
+    # A text filter prints what it is given as input: `cat <(...)`, `cat <<< "..."`.
+    if name in PASSES_ON - PRINTS_ARGUMENTS:
+        held = [a for a in held if a.startswith("<<<") or a.lstrip("<") == HELD]
+    elif name not in PRINTS_ARGUMENTS:
+        held = []
+    if held and not (name in GREPS and grep_args(name, args)[0]):
+        return f"{name} of a secret read in a substitution", VALUE
+    return secret_reader(name, args)
+
+
+def hold_secrets(text: str, depth: int, heredoc: bool = False) -> tuple[str, tuple[str, str] | None]:
+    """The text with its substitutions cut out, HELD in place of each one that
+    captures a secret; and the hit for one whose secret is not captured."""
+    flat, cut = substitutions(text, heredoc)
+    hits = [secret_leak(inner, depth + 1) for inner in cut]
+    marks = iter([HELD if hit else CUT for hit in hits])
+    return (re.sub(CUT, lambda _: next(marks, CUT), flat),
+            next((hit for hit in hits if hit and hit[1] == ON_STDERR), None))
+
+
+def secret_leak(command: str, depth: int = 0) -> tuple[str, str] | None:
+    """(headline, kind) when the command's output holds a secret. A secret that
+    is captured in `$(...)`, written to a file, or read by a command that uses it
+    is not printed. A variable is not followed: `K=$(op read x); echo "$K"` passes."""
+    if depth > MAX_DEPTH or not command.strip():
+        return None
+    command = re.sub(r"\\\r?\n", " ", command)
+    found: list[tuple[str, str] | None] = []
+
+    def heredoc(m: re.Match) -> str:
+        if heredoc_to_shell(command, m):
+            found.append(secret_leak(m.group(4), depth + 1))
+        elif not re.search(r"['\"]", m.group(1)):
+            body, hit = hold_secrets(m.group(4), depth, heredoc=True)
+            found.append(hit)
+            if HELD in body:
+                return f"<<<{HELD} {m.group(3)}"
+        return m.group(1) + m.group(3)
+
+    flat, hit = hold_secrets(HEREDOC.sub(heredoc, command), depth)
+    found.append(hit)
+    for stages in parse(flat):
+        for k, words in enumerate(stages):
+            hit = secret_stage(words, depth)
+            if hit and (hit[1] == ON_STDERR or (
+                    all(passes_on(later, hit[1]) for later in stages[k + 1:])
+                    and not {TO_DEV_NULL, TO_FILE} & set(stages[-1]))):
+                found.append(hit)
+    return next((hit for hit in found if hit), None)
 
 
 def heredoc_to_shell(command: str, m: re.Match) -> bool:
@@ -742,19 +979,13 @@ def analyze(command: str, depth: int, scope: Scope) -> Hit | None:
 
     flat, cut = substitutions(command)
     inners += cut
-    try:
-        parsed = pipelines(flat)
-    except ValueError:
-        stripped = re.sub(r"(?m)(^|\s)#.*$", r"\1", flat)
-        try:
-            parsed = pipelines(stripped)
-        except ValueError:
-            parsed = crude_pipelines(stripped)
-
-    for stages in parsed:
+    for stages in parse(flat):
+        stages = [[w for w in words if w != TO_FILE] for words in stages]
         for k, words in enumerate(stages):
             hit = stage_leak(words, depth, scope, piped=k > 0)
-            if hit and TO_DEV_NULL not in words and not any(
+            # Only on the last stage: zsh runs these commands, and there
+            # `cmd >/dev/null | head` sends the output to both (MULTIOS).
+            if hit and TO_DEV_NULL not in stages[-1] and not any(
                     sanitizes(later, hit[0]) for later in stages[k + 1:]):
                 return hit
         scope.note(stages[0])
@@ -837,6 +1068,26 @@ Make changes in the template, then materialize it. Writing the live file is
 not blocked. No text filter is accepted: a TOML value can span lines.""",
 }
 MESSAGES[GETENV] = MESSAGES[LAUNCHD]
+MESSAGES[SECRET] = """\
+This prints a live credential into the session transcript, which is persisted,
+ingested by Recall, and archived to R2. On 2026-12-02 two commands like this
+leaked one each, and the only repair is to replace the key.
+
+Use the value without printing it:
+  with-secret <item> --as VAR -- <command>      one command gets it, as $VAR
+  KEY=$(op read op://vault/item/field)          captured; do not echo it after
+  op read ... | npx wrangler secret put NAME    read on stdin by what needs it
+
+Check it without printing it:
+  op read ... | wc -c                           its length
+  op read ... | grep -q '^prefix_' && echo ok   how it starts
+  op read ... >/dev/null && echo readable       with no pipe after it: zsh sends the
+                                                output to /dev/null and to the pipe
+  [ "$(op read ...)" = "$KEY" ] && echo same
+
+See an item's fields, or one that is not secret (a hostname, a note):
+  op item get <item>                            concealed fields stay concealed
+  op item get <item> --format json | jq -r '.fields[].label'"""
 
 
 def deny(hit: Hit) -> None:
@@ -894,6 +1145,9 @@ def check(payload: dict) -> None:
         hit = analyze(command, 0, scope)
         if hit:
             deny(hit)
+        secret = secret_leak(command)
+        if secret:
+            deny((SECRET, secret[0]))
 
 
 def main() -> None:

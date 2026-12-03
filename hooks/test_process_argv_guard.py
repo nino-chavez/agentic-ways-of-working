@@ -11,6 +11,7 @@ helper can only ever produce well-shaped payloads (json-shape-guard gap,
 """
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -382,6 +383,211 @@ ALLOW_CONFIG = [
     f"git commit -m 'deny reads of {CONFIG}'",
 ]
 
+# Commands that print a credential straight from a secrets manager. Two leaked one
+# into a transcript on 2026-12-02: a bare `with-secret`, and one whose output was
+# thought to be hidden. The item names are made up and nothing here is run.
+REF = "'op://Example Vault/Example item/credential'"
+KEYCHAIN = "security find-generic-password -a me -s example"
+ITEM_JSON = "op item get 'Example item' --vault 'Example Vault' --format json"
+
+DENY_SECRET = [
+    "with-secret 'Example item'",
+    "with-secret 'Example item' --field api_key",
+    "~/.local/bin/with-secret 'Example item' 2>&1 | head -3",
+    # without --as it prints the value and never runs the command
+    "with-secret 'Example item' --field api_key -- sh -c 'curl -H \"k: $SECRET\" https://example.com'",
+    f"op read {REF}",
+    f"op read -n {REF}",
+    f"op read {REF} 2>/dev/null",
+    f"op read {REF} && echo ok",
+    f"op --account my.example.com read {REF}",
+    f"env -u OP_SERVICE_ACCOUNT_TOKEN op --account my.example.com read {REF}",
+    f"opw read {REF}",
+    f"zsh -lic \"opw read {REF}\"",
+    f"for f in a b; do op read \"op://Example Vault/Example item/$f\"; done",
+    "op item get 'Example item' --reveal",
+    "op item get 'Example item' --fields label=credential --reveal",
+    "op item get 'Example item' --fields credential",
+    "op item get 'Example item' --fields=label=credential",
+    # concealed fields are only concealed in the human-readable output
+    ITEM_JSON,
+    "op item get 'Example item' --format=json",
+    "op --format json item get 'Example item'",
+    f"{ITEM_JSON} | head -40",
+    f"{ITEM_JSON} | grep -A2 credential",
+    f"{ITEM_JSON} | jq .",
+    f"{ITEM_JSON} | jq",
+    f"{ITEM_JSON} | jq -r '.fields'",
+    f"{ITEM_JSON} | jq '.fields[]'",
+    f"{ITEM_JSON} | jq '{{title, fields}}'",
+    f"{ITEM_JSON} | jq '.fields[] | select(.label==\"credential\")'",
+    f"{ITEM_JSON} | jq -r '.fields[] | select(.label==\"credential\") | .value'",
+    f"{ITEM_JSON} | jq '.fields[] | {{label, value}}'",
+    f"{ITEM_JSON} | jq '.fields[] | \"\\(.label) \\(.value[0:4])\"'",
+    # a write prints the item back; the second is what leaked on 2026-11-30, when
+    # its error path printed the end of the text
+    "op item create --category password --title x --format json 'password=x'",
+    "opw-agent item create --template t.json --format json 2>&1 | python3 -c \"import sys; t=sys.stdin.read(); print(t[-400:])\"",
+    "opw-agent item edit 'Example item' 'credential[concealed]=x' --format json | node -e 'x'",
+    # a filter that names plain fields and prints others
+    f"{ITEM_JSON} | jq '.fields[] | select(.label != \"notesPlain\") | .value'",
+    f"{ITEM_JSON} | jq '.fields[] | select(.label==\"username\" or .type==\"CONCEALED\") | .value'",
+    f"{ITEM_JSON} | jq '(.fields[] | select(.label==\"username\") | .value), (.fields[] | .value)'",
+    f"{ITEM_JSON} | jq '.fields[] | {{len: (.value | length), value}}'",
+    "op item get 'Example item' --fields username,credential",
+    "op read 'op://Example Vault/username/credential'",
+    "op read 'op://Example Vault/Example item/username?attribute=otp'",
+    "op document get 'Example key file'",
+    "op inject -i template.env",
+    "cat template.env | op inject",
+    "op inject -i template.env | head -5",
+    "mcp-op-headers example",
+    "mcp-op-headers example --live",
+    "/usr/bin/python3 ~/.local/bin/mcp-op-headers example --refresh",
+    "python3 adapters/mcp-auth-headers.py",
+    "python3 -I adapters/mcp-auth-headers.py",
+    "adapters/mcp-auth-headers.py --refresh | head -c 40",
+    f"{KEYCHAIN} -w",
+    "security find-generic-password -ws example",
+    "security find-internet-password -s example.com -w",
+    f"{KEYCHAIN} -w ~/Library/Keychains/login.keychain-db | head -c 8",
+    # -g prints the password on stderr, which neither $(...) nor >/dev/null catches
+    f"{KEYCHAIN} -g",
+    f"{KEYCHAIN} -g >/dev/null",
+    f"x=$({KEYCHAIN} -g)",
+    f"{KEYCHAIN} -g 2>&1 >/dev/null | grep password",
+    # The Bash tool runs zsh, where a pipe after >/dev/null still gets the output
+    # (MULTIOS). The first two are the second leak's shape.
+    "for i in 1 2; do /usr/bin/time -p with-secret 'Example item' 2>&1 >/dev/null | head -1; done",
+    "/usr/bin/time -p with-secret 'Example item' 2>&1 >/dev/null | awk '/real/{print $2}'",
+    f"op read {REF} >/dev/null | cat",
+    f"op read {REF} > out.txt | tail -1",
+    # text filters hand it on, whole or in part
+    f"op read {REF} | head -c 8",
+    f"op read {REF} | cut -c1-3",
+    f"op read {REF} | tr -d '\\n'",
+    f"op read {REF} | base64",
+    f"op read {REF} | sed -E 's/(.{{3}}).*/\\1/'",
+    f"op read {REF} | tee key.txt",
+    f"op read {REF} | jq -r .token",
+    f"op read {REF} | xargs echo",
+    f"op read {REF} | grep .",
+    f"op read {REF} >&2",
+    f"op read {REF} > /dev/stderr",
+    # captured, then printed
+    f"echo \"$(op read {REF})\"",
+    f"echo `op read {REF}`",
+    f"printf 'KEY=%s\\n' \"$(op read {REF})\"",
+    f"printf 'KEY=%s\\n' \"$(op read {REF})\" | head -2",
+    f"echo \"$(op read {REF} | cut -c1-4)\"",
+    f"bash -c \"echo $(op read {REF})\"",
+    f"cat <<< \"$(op read {REF})\"",
+    f"cat <<EOF\nKEY=$(op read {REF})\nEOF",
+    f"bash <<'EOF'\nop read {REF}\nEOF",
+    f"cat <(op read {REF})",
+    f"cat < <(op read {REF})",
+    f"diff <(op read {REF}) key.txt",
+    f"grep -rn \"$(op read {REF})\" .",
+    f"echo \"$(echo \"$(op read {REF})\")\"",
+]
+
+ALLOW_SECRET = [
+    # handed to one command
+    "with-secret 'Example item' --as GH_TOKEN -- gh api user",
+    "with-secret 'Example item' --field api_key --as KEY -- sh -c 'curl -H \"k: $KEY\" https://example.com'",
+    "with-secret --help",
+    "command -v with-secret",
+    "sed -n 1,40p \"$(command -v with-secret)\" | head -20",
+    # captured
+    f"KEY=$(op read {REF})",
+    f"KEY=\"$(op read {REF} 2>/dev/null)\"; echo ${{#KEY}}",
+    f"export KEY=$(op read {REF} | tr -d '\\n')",
+    "export KEY=\"$(with-secret 'Example item')\"; npm test",
+    f"KEY=$(op read {REF}) npx tsx smoke.mts 2>&1 | tail -40",
+    f"[ \"$(op read {REF})\" = \"$T\" ] && echo same || echo different",
+    f"[[ -n \"$(op read {REF})\" ]] && echo set",
+    f"T=$({KEYCHAIN} -w 2>/dev/null | tr -d '\\n'); echo \"${{#T}}\"",
+    # passed to a command that does not print it
+    f"curl -sS -H \"Authorization: Bearer $(op read {REF})\" https://example.com | jq .name",
+    f"security add-generic-password -U -a me -s example -w \"$(op read {REF})\" && echo stored",
+    f"jq -n --arg k \"$(op read {REF})\" '{{k:$k}}' | curl -d @- https://example.com",
+    f"op read {REF} | npx wrangler secret put EXAMPLE",
+    f"op read {REF} | tr -d '\\n' | npx wrangler secret put EXAMPLE",
+    f"op read {REF} | gh secret set EXAMPLE",
+    f"op read {REF} | tr -d '\\n' | shasum -a 256 | cut -c1-12",
+    f"echo \"$(op read {REF} | shasum | cut -c1-10)\"",
+    f"docker login -u me --password-stdin < <(op read {REF})",
+    f"grep -rl \"$(op read {REF})\" . && echo found",
+    f"sed -i '' \"s/PLACEHOLDER/$(op read {REF})/\" config.ini",
+    f"printf %s \"$(op read {REF})\" | npx wrangler secret put EXAMPLE",
+    f"case \"$(op read {REF})\" in ex_*) echo ok;; esac",
+    # thrown away, counted, or yes/no
+    "with-secret 'Example item' >/dev/null",
+    f"op read {REF} >/dev/null 2>&1 && echo readable",
+    f"op read {REF} &>/dev/null && echo readable",
+    f"op read {REF} 2>/dev/null | wc -c",
+    f"op read {REF} | tr -d '\\n' | wc -c | tr -d ' '",
+    f"op read {REF} | grep -c '^ex_'",
+    f"op read {REF} | grep -q '^ex_' && echo ok",
+    f"op read {REF} | cut -c1-4 >/dev/null",
+    f"echo \"len $(op read {REF} | wc -c)\"",
+    f"{KEYCHAIN} -w | wc -c",
+    f"{KEYCHAIN} -w >/dev/null 2>&1 && echo present",
+    f"{KEYCHAIN}",
+    "security find-generic-password -s wg -a wg",
+    # written to a file
+    f"op read {REF} > .env",
+    f"(umask 077; op read {REF} > key.txt) && ls -l key.txt",
+    f"op read {REF} -o key.pem",
+    f"op read --out-file key.pem {REF}",
+    f"printf 'KEY=%s\\n' \"$(op read {REF})\" > .dev.vars && ls -l .dev.vars",
+    f"cat > .env <<EOF\nKEY=$(op read {REF})\nEOF",
+    f"{ITEM_JSON} > item.json",
+    "op inject -i template.env -o .env --force",
+    "op inject --in-file template.env --out-file=.env",
+    "op document get 'Example key file' --out-file key.p8",
+    # names, not values
+    "op item list --vault 'Example Vault' --format json | jq -r '.[].title'",
+    "op item list --vault 'Example Vault' | grep -i example",
+    "op item get 'Example item' --vault 'Example Vault'",
+    "op item edit 'Example item' 'notesPlain=x' >/dev/null 2>&1",
+    f"{ITEM_JSON} | jq '{{title, fields: [.fields[] | {{label, type}}]}}'",
+    f"{ITEM_JSON} | jq -r '.fields[] | .label'",
+    f"{ITEM_JSON} | jq -r '[.fields[].label] | join(\", \")'",
+    f"{ITEM_JSON} | jq '[.fields[] | select(.value != null and .value != \"\") | .label]'",
+    f"{ITEM_JSON} | jq '{{version, updated_at}}'",
+    "opw-agent item create --template t.json --format json 2>&1 | jq -c '{id, title, created_at}'",
+    f"{ITEM_JSON} | python3 -c \"import json,sys; print([f['label'] for f in json.load(sys.stdin)['fields']])\"",
+    f"{ITEM_JSON} | jq '[.fields[] | {{label, type}}] | map(select(.label|test(\"key\")))'",
+    f"{ITEM_JSON} | jq '.fields[] | {{label, len: ((.value // \"\") | length)}}'",
+    f"{ITEM_JSON} | jq -r '.fields[] | \"\\(.label) \\(.value|length)\"'",
+    # the fields of 1Password's API Credential template that hold no secret
+    "op read 'op://Example Vault/Example item/hostname'",
+    "op read 'op://Example Vault/Example item/notesPlain' | head -20",
+    "op read \"op://Example Vault/Example item/valid from\"",
+    "op item get 'Example item' --fields label=notesPlain --reveal | head -20",
+    "op item get 'Example item' --fields=notesPlain,username,hostname",
+    "op item get 'Example item' --fields username --format json",
+    "echo \"user: $(op item get 'Example item' --fields label=username)\"",
+    f"{ITEM_JSON} | jq -r '.fields[] | select(.label==\"notesPlain\") | .value' | head -5",
+    f"{ITEM_JSON} | jq -r '.fields[] | select(.id==\"notesPlain\" or .label==\"username\")|.value // \"\"'",
+    "mcp-op-headers --list",
+    "mcp-op-headers example --clear-cache",
+    "mcp-op-headers example >/dev/null && echo ok",
+    "mcp-op-headers example | python3 -c 'import json,sys; print(len(json.load(sys.stdin)))'",
+    "python3 -m unittest tests.test_mcp_op_headers",
+    "op --help | grep -i cache",
+    "op read --help",
+    "op whoami",
+    "op run --env-file .env.tpl -- npm test",
+    # prose
+    "git commit -m 'deny op read and with-secret without --as'",
+    "rg -n 'op read' docs",
+    "echo 'never run op read op://x/y/z'",
+    "cat > note.md <<'EOF'\nKEY=$(op read op://x/y/z)\nEOF",
+    "cat ~/.local/bin/mcp-op-headers | head -20",
+]
+
 
 class ProcessArgvGuard(unittest.TestCase):
     def setUp(self):
@@ -440,6 +646,31 @@ class ProcessArgvGuard(unittest.TestCase):
         for command in ALLOW_CONFIG:
             with self.subTest(command=command):
                 self.assertEqual(self.bash(command)[0], "allow")
+
+    def test_secret_reader_forms(self):
+        for command in DENY_SECRET:
+            with self.subTest(command=command):
+                verdict, reason = self.bash(command)
+                self.assertEqual(verdict, "deny")
+                self.assertIn("with-secret <item> --as VAR -- <command>", reason)
+        for command in ALLOW_SECRET:
+            with self.subTest(command=command):
+                self.assertEqual(self.bash(command)[0], "allow")
+
+    def test_dev_null_before_a_pipe_hides_nothing(self):
+        """zsh sends stdout to both the file and the pipe (MULTIOS), so a redirection
+        counts only on the last stage. Shown on harmless text where zsh is installed."""
+        for command in ("ps aux >/dev/null | grep node", "pgrep -fl node >/dev/null | head",
+                        "launchctl print gui/501/x 2>&1 >/dev/null | head -5",
+                        "ps aux | grep node >/dev/null | cat"):
+            with self.subTest(command=command):
+                self.assertEqual(self.bash(command)[0], "deny")
+        self.assertEqual(self.bash("ps aux >/dev/null | wc -l")[0], "allow")
+        zsh = shutil.which("zsh")
+        if zsh:
+            shown = subprocess.run([zsh, "-fc", "echo harmless >/dev/null | cat"], capture_output=True,
+                                   text=True, timeout=10, stdin=subprocess.DEVNULL).stdout
+            self.assertEqual(shown, "harmless\n")
 
     def test_process_listing_to_dev_null_or_through_process_substitution(self):
         self.assertEqual(self.bash("ps aux >/dev/null")[0], "allow")
