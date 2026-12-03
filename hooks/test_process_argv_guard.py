@@ -84,6 +84,8 @@ DENY = [
     # a heredoc fed to a shell is the command, not prose
     "bash <<'EOF'\nps aux\nEOF",
     "cat <<'EOF' | sh\npgrep -fl wrangler\nEOF",
+    # a here-string is not a heredoc: the lines after it are commands
+    "tr a b <<< echo\npgrep -fl wrangler\necho done",
     "sudo zsh -s <<EOF\necho hi\nps -ef\nEOF",
     # commit review of 95d64a3
     "cat <<EOF\n$(ps aux)\nEOF",
@@ -238,6 +240,9 @@ ALLOW_LAUNCHD = [
 ]
 
 DENY_CONFIG = [
+    'cat "$(echo /Users/)me/.codex/config.toml"',
+    'cat "$(echo /Users)$(echo /me)/.codex/config.toml"',
+    "tr a b <<< echo\ncat ~/.codex/config.toml\necho done",
     f"cat {CONFIG}",
     "cat '{home}/.codex/config.toml'",
     "cat $HOME/.codex/config.toml",

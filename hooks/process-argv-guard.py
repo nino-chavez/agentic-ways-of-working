@@ -105,10 +105,12 @@ Hit = tuple[str, str]  # (source, headline)
 
 MAX_DEPTH = 4
 OPS = ";&|()<>\n"
-HEREDOC = re.compile(r"(<<-?\s*['\"]?(\w+)['\"]?)([^\n]*)\n(.*?)\n\s*\2\b", re.S)
+HEREDOC = re.compile(r"((?<!<)<<-?\s*['\"]?(\w+)['\"]?)([^\n]*)\n(.*?)\n\s*\2\b", re.S)
 SUBST = re.compile(r"\$\(([^()]*)\)|`([^`]*)`")
 SINGLE_QUOTED = re.compile(r"'[^']*'")
-CUT = "_"  # stands in for a substitution that was cut out and analysed on its own
+# Stands in for a substitution that was cut out and analysed on its own: a
+# private-use character, which no path holds.
+CUT = "\ue000"
 TO_DEV_NULL = "\0stdout-to-dev-null"  # a word no command line can hold
 ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 PROC_PATH = re.compile(r"^<?/proc/[^/\s]+/(cmdline|environ)$")
@@ -418,7 +420,7 @@ class Scope:
                 # Copies that bootstrap backs up, or a folder only the shell knows.
                 if folder.startswith(os.path.join(self.home, ".local", "state") + os.sep):
                     return True
-                if "$" in folder or CUT in folder.split("/"):
+                if "$" in folder or CUT in folder:
                     return True
         return False
 
