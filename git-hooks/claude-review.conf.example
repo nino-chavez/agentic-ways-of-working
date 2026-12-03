@@ -1,6 +1,7 @@
 # Copy to a repo root as `.claude-review.conf` to tune when commits get
 # auto-reviewed by Claude (post-commit, billed to your Claude subscription).
 #
+# Permission comes only from your external allow list, never this file.
 # A commit triggers a background review if EITHER:
 #   - it changes a file matching `paths`, OR
 #   - its net changed lines (excluding `skip_paths`) >= `min_changed_lines`.

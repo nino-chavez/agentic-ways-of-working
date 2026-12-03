@@ -38,6 +38,131 @@
 
 set -uo pipefail
 
+# A calling hook exports these, and they would point every git command below,
+# the reviewer's included, at a repo other than the one named in $1.
+unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE GIT_PREFIX \
+      GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+
+# One permission check serves the hook and direct runs. Do not print remotes:
+# they may contain credentials. -I keeps Python from importing a module out of
+# the repo being judged, which could then approve itself.
+allowed() {
+  python3 -I - "$1" "${CLAUDE_REVIEW_ALLOW:-${XDG_CONFIG_HOME:-$HOME/.config}/claude-review/allow.txt}" <<'PYCODE'
+import fnmatch
+import os
+import re
+import subprocess
+import sys
+from urllib.parse import urlsplit
+
+repo, list_file = sys.argv[1:]
+def git(*args):
+    return subprocess.check_output(['git', '-C', repo, *args], stderr=subprocess.DEVNULL, text=True).strip()
+
+def normalize(url):
+    if '://' in url:
+        u = urlsplit(url)
+        if u.scheme.lower() not in ('http', 'https', 'ssh', 'git') or not u.hostname or u.query or u.fragment:
+            raise ValueError()
+        _ = u.port
+        host, path = u.hostname, u.path
+    else:
+        m = re.fullmatch(r'(?:[^@/:]+@)?([^/:]+):(.+)', url)
+        if not m:
+            raise ValueError()
+        host, path = m.groups()
+    path = path.strip('/')
+    if path.lower().endswith('.git'):
+        path = path[:-4]
+    parts = path.split('/')
+    if len(parts) != 2 or any(not p or p in ('.', '..') for p in parts):
+        raise ValueError()
+    if not re.fullmatch(r'[a-zA-Z0-9.-]+', host) or any(not re.fullmatch(r'[a-zA-Z0-9_.-]+', p) for p in parts):
+        raise ValueError()
+    return (host + '/' + path).lower()
+
+try:
+    common = os.path.realpath(git('rev-parse', '--path-format=absolute', '--git-common-dir'))
+    # A submodule or bare repo has no main checkout, so only its remotes can allow it.
+    main = os.path.dirname(common) if common.endswith('/.git') else None
+    # A denied folder covers everything under it: worktrees, submodules, bare repos.
+    places = set()
+    for place in (common, os.path.realpath(git('rev-parse', '--show-toplevel'))):
+        while place != '/':
+            places.add(place)
+            place = os.path.dirname(place)
+    with open(list_file, encoding='utf-8') as f:
+        lines = [line.strip() for line in f if line.strip() and not line.lstrip().startswith('#')]
+    if not lines:
+        raise ValueError()
+    patterns = [(line.startswith('!'), line[1:].strip() if line.startswith('!') else line) for line in lines]
+    # A pattern that can never match is a deny the person thinks is working, so
+    # one bad line turns everything off.
+    for _, p in patterns:
+        if not (p.startswith('/') or re.fullmatch(r'[\w.*?-]+/[\w.*?-]+/[\w.*?-]+', p)) or p.lower().endswith('.git') or re.search(r'\s#', p):
+            print(f'claude-review: not a path or host/owner/repo pattern: {p!r}', file=sys.stderr)
+            raise ValueError()
+    remotes, ssh_remotes = [], set()
+    for name in git('remote').splitlines():
+        for kind in ([], ['--push']):
+            urls = git('remote', 'get-url', '--all', *kind, name).splitlines()
+            if not urls:
+                raise ValueError()
+            remotes.extend(normalize(url) for url in urls)
+            ssh_remotes.update(normalize(url) for url in urls
+                               if '://' not in url or url.lower().startswith('ssh:'))
+    def matches(pattern, value):
+        return value is not None and fnmatch.fnmatchcase(value, pattern)
+    def remote_allowed(r):
+        return any(not deny and not p.startswith('/') and matches(p.lower(), r) for deny, p in patterns)
+    path_allow = any(not deny and p.startswith('/') and matches(p, main) for deny, p in patterns)
+    def spellings(pattern):
+        # A deny typed through a symlink must still deny, so resolve the part before any glob.
+        pattern = pattern.rstrip('/')
+        fixed = re.split(r'[*?[]', pattern, maxsplit=1)[0]
+        fixed = fixed if fixed == pattern else fixed.rpartition('/')[0]
+        return {pattern, os.path.realpath(fixed or '/').rstrip('/') + pattern[len(fixed):]}
+    # Case is ignored here because macOS disks ignore it; denying too much is the safe side.
+    path_deny = any(deny and p.startswith('/') and matches(q.lower(), place.lower())
+                    for deny, p in patterns for q in spellings(p) for place in places)
+    remote_deny = any(deny and not p.startswith('/') and matches(p.lower(), r) for deny, p in patterns for r in remotes)
+    # An ssh host can be an alias from ~/.ssh/config (`git@github.com-work:owner/repo`), and
+    # nothing in its spelling says so. So a deny covers its owner/repo on every ssh host. A
+    # deny of a whole host names no owner to compare, so there the remote needs its own allow
+    # line, with the host spelled out.
+    def vouched(r):
+        return any(not deny and not p.startswith('/') and not re.search(r'[*?]', p.split('/')[0])
+                   and matches(p.lower(), r) for deny, p in patterns)
+    for owner_repo in [p.lower().split('/', 1)[1] for deny, p in patterns if deny and not p.startswith('/')]:
+        whole_host = not re.search(r'[^*?/]', owner_repo)
+        if any(matches(owner_repo, r.split('/', 1)[1]) and not (whole_host and vouched(r)) for r in ssh_remotes):
+            remote_deny = True
+    all_allowed = bool(remotes) and all(remote_allowed(r) for r in remotes)
+    if path_deny or remote_deny or not (path_allow or all_allowed):
+        raise ValueError()
+except (OSError, UnicodeError, ValueError, subprocess.SubprocessError):
+    sys.exit(1)
+PYCODE
+}
+
+# Say where the list is and which line would allow this repo. Never print a remote.
+not_allowed() {
+  local list common line
+  list="${CLAUDE_REVIEW_ALLOW:-${XDG_CONFIG_HOME:-$HOME/.config}/claude-review/allow.txt}"
+  common="$(git -C "$1" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)"
+  case "$common" in
+    */.git) line="$(cd "${common%/.git}" 2>/dev/null && pwd -P)" ;;
+    *)      line="its host/owner/repo" ;;
+  esac
+  printf 'claude-review: not allowed; check %s and add: %s (remove matching denies; all remotes must be parseable)\n' "$list" "$line" >&2
+}
+
+if [ "${1:-}" = --allowed ]; then
+  allowed "${2:?repo required}" && exit 0
+  not_allowed "$2"
+  exit 1
+fi
+
 REPO="${1:?repo required}"
 SHA="${2:?sha required}"
 LOCK="${3:-}"
@@ -46,6 +171,12 @@ cleanup() { [ -n "$LOCK" ] && rmdir "$LOCK" 2>/dev/null; return 0; }
 trap cleanup EXIT
 
 cd "$REPO" || exit 1
+# Judge and review the same folder: a relative path would resolve again from here.
+REPO="$(pwd -P)"
+if ! allowed "$REPO"; then
+  not_allowed "$REPO"
+  exit 1
+fi
 
 # The VERDICT line must carry the full sha, because the HEAD gate greps for
 # `$(git rev-parse HEAD)`. A short sha passed by hand on 2026-11-03 was written

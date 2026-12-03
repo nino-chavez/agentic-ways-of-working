@@ -135,6 +135,9 @@ fi
 
 [ -n "$triggered" ] || exit 0
 
+# The runner owns the rule and prints the reason.
+"$HOOK_DIR/claude-review-run.sh" --allowed "$REPO" || exit 0
+
 # ---- Launch (single-flight, detached) -------------------------------------
 
 LOCK="$GIT_DIR/claude-review.lock"

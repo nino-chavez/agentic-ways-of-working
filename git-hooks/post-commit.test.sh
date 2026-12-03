@@ -12,13 +12,18 @@ set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 HOOK="${HOOK:-$HERE/post-commit}"
 TMP="$(mktemp -d)"
+  TMP="$(cd "$TMP" && pwd -P)"
 trap 'rm -rf "$TMP"' EXIT
+export HOME="$TMP/home" XDG_CONFIG_HOME="$TMP/home/config"
+mkdir -p "$HOME"
+export CLAUDE_REVIEW_ALLOW="$TMP/allow"
+printf "%s/*\n" "$TMP" > "$CLAUDE_REVIEW_ALLOW"
 
 HOOKS="$TMP/hooks"
 mkdir -p "$HOOKS"
 cp "$HOOK" "$HOOKS/post-commit"
 # Stub reviewer: the test only checks the trigger, never spends a review.
-printf '#!/bin/sh\nrmdir "$3" 2>/dev/null\nexit 0\n' > "$HOOKS/claude-review-run.sh"
+printf '#!/bin/sh\n[ "$1" = --allowed ] && exit 0\nrmdir "$3" 2>/dev/null\nexit 0\n' > "$HOOKS/claude-review-run.sh"
 chmod +x "$HOOKS/post-commit" "$HOOKS/claude-review-run.sh"
 
 fails=0
@@ -92,5 +97,42 @@ printf 'enabled = false\n' > "$r/.claude-review.conf"; g git -C "$r" add -A
 g git -C "$r" -c core.hooksPath=/dev/null commit -q -m "disable"
 echo more >> "$r/rules/a.md"; g git -C "$r" add -A
 if commit_reviews "$r" "after disable"; then fail "a repo already disabled stays unreviewed"; else pass "a repo already disabled stays unreviewed"; fi
+
+# Exercise the real permission check before the hook starts a background job.
+cp "$HERE/claude-review-run.sh" "$HOOKS/claude-review-run.sh"
+mkdir -p "$TMP/bin"
+printf '#!/bin/sh\nprintf called >> "$CLAUDE_TEST_LOG"\necho "VERDICT: PASS"\n' > "$TMP/bin/claude"
+chmod +x "$TMP/bin/claude"
+export PATH="$TMP/bin:$PATH" CLAUDE_TEST_LOG="$TMP/called"
+r="$(new_repo denied)"
+g git -C "$r" remote add origin https://github.com/other/repo.git
+printf 'github.com/owner/*\n' > "$CLAUDE_REVIEW_ALLOW"
+echo changed >> "$r/src/c.txt"; g git -C "$r" add -A
+out="$(REVIEW=1 git -C "$r" -c core.hooksPath="$HOOKS" commit -q -m forced 2>&1)"
+if [ ! -e "$CLAUDE_TEST_LOG" ] && [[ "$out" == *"$CLAUDE_REVIEW_ALLOW"* ]] && [[ "$out" == *"$r"* ]] && [ "$(printf '%s\n' "$out" | wc -l | tr -d ' ')" = 1 ]; then
+  pass "forced disallowed commit succeeds with one message and no review"
+else
+  fail "forced disallowed commit succeeds with one message and no review"
+fi
+
+# A list symlinked out of a dotfiles checkout counts, and a submodule is judged by its remote.
+RUN="$HERE/claude-review-run.sh"
+dots="$(new_repo dots)"
+printf 'github.com/owner/*\n!github.com/owner/client-*\n' > "$dots/allow.txt"
+ln -sf "$dots/allow.txt" "$TMP/linked"
+export CLAUDE_REVIEW_ALLOW="$TMP/linked"
+mine="$(new_repo mine)"; g git -C "$mine" remote add origin git@github.com:owner/mine.git
+if "$RUN" --allowed "$mine"; then pass "a list symlinked from a checkout is read"; else fail "a list symlinked from a checkout is read"; fi
+g git -C "$mine" -c protocol.file.allow=always submodule add -q "$r" sub
+g git -C "$mine/sub" remote set-url origin https://github.com/owner/sub.git
+if "$RUN" --allowed "$mine/sub"; then pass "a submodule with an allowed remote runs"; else fail "a submodule with an allowed remote runs"; fi
+g git -C "$mine/sub" remote set-url origin https://github.com/owner/client-a.git
+if "$RUN" --allowed "$mine/sub"; then fail "a denied submodule stays off"; else pass "a denied submodule stays off"; fi
+
+g git -C "$mine/sub" remote set-url origin https://github.com/owner/sub.git
+for deny in "$mine" "$TMP/min*" "$mine/"; do
+  printf 'github.com/owner/*\n!%s\n' "$deny" > "$dots/allow.txt"
+  if "$RUN" --allowed "$mine/sub" 2>/dev/null; then fail "denied folder covers its submodule ($deny)"; else pass "denied folder covers its submodule"; fi
+done
 
 [ "$fails" -eq 0 ] && echo "all passed" || { echo "$fails failed"; exit 1; }

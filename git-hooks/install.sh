@@ -90,3 +90,9 @@ case "$MODE" in
     echo "Per-repo installs: delete post-commit, prepare-commit-msg, commit-msg + claude-review-run.sh from that repo's hooks dir."
     ;;
 esac
+
+if [ "$MODE" != uninstall ]; then
+  echo "Reviews stay off until you list a repo in ${CLAUDE_REVIEW_ALLOW:-${XDG_CONFIG_HOME:-$HOME/.config}/claude-review/allow.txt}."
+  echo "Add a remote pattern such as github.com/owner/repo or an absolute main-checkout path."
+  echo "See git-hooks/README.md for deny rules and remote requirements."
+fi
