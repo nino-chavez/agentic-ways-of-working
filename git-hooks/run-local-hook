@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Global pass-through hook (installed via `git config --global core.hooksPath`).
+#
+# Git reads one hooks folder. Once a global one is set, a repo's own
+# .git/hooks/pre-commit, pre-push and the rest stop running and nothing says so:
+# a client's secret scan or a Git LFS upload is skipped without a word. This
+# script is installed under each of those names. It runs the repo's hook of the
+# same name with the same arguments and input, and returns its exit status, so a
+# hook that refuses a commit or a push still refuses it.
+set -uo pipefail
+
+NAME="$(basename "$0")"
+COMMON_DIR="$(git rev-parse --git-common-dir 2>/dev/null)" || exit 0
+LOCAL_HOOK="$COMMON_DIR/hooks/$NAME"
+[ -x "$LOCAL_HOOK" ] || exit 0
+# This folder may itself be the repo's hooks folder; do not call ourselves.
+[ "$LOCAL_HOOK" -ef "$0" ] && exit 0
+exec "$LOCAL_HOOK" "$@"

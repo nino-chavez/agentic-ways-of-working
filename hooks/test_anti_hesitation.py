@@ -53,6 +53,27 @@ def assistant(text: str) -> dict:
     return {"type": "assistant", "message": {"content": [{"type": "text", "text": text}]}}
 
 
+class ClassifyHesitationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.hook = load_hook()
+
+    def test_a_permission_question_is_flagged(self) -> None:
+        for closing in ("Tests pass. Should I continue with the next file?",
+                        "The deploy went out this morning. The docs are stale. Want me to update them?"):
+            with self.subTest(closing=closing):
+                self.assertIsNotNone(self.hook.classify_hesitation(closing))
+
+    def test_a_question_about_a_step_that_should_wait_is_left_alone(self) -> None:
+        for closing in ("Two migrations are pending. Should I proceed?",
+                        "Preflight passed. Should I proceed with the production deploy?",
+                        "Want me to send it to the list?",
+                        "That table still has rows. Shall I drop it?",
+                        "This needs a force-push. Should I continue?",
+                        "The plan costs $20. Want me to buy it?"):
+            with self.subTest(closing=closing):
+                self.assertIsNone(self.hook.classify_hesitation(closing))
+
+
 class ClassifyHandoffTests(unittest.TestCase):
     def setUp(self) -> None:
         self.hook = load_hook()

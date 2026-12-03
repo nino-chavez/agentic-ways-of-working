@@ -51,10 +51,31 @@ install_files() {  # $1 = destination dir, $2 = "keep" to never replace a foreig
   done
 }
 
+# Every other hook a repo may have of its own. Git runs only the global folder
+# once it is set, so each name needs a script there that calls the repo's hook.
+# Left out: reference-transaction, which git starts several times per command.
+PASS_THROUGH="applypatch-msg pre-applypatch post-applypatch pre-commit pre-merge-commit
+  pre-rebase post-checkout post-merge pre-push post-rewrite pre-auto-gc sendemail-validate"
+
+install_pass_through() {  # $1 = destination dir
+  local dest="$1" name
+  for name in $PASS_THROUGH; do
+    if { [ -e "$dest/$name" ] || [ -L "$dest/$name" ]; } \
+       && ! grep -q '^# Global pass-through hook (installed via' "$dest/$name" 2>/dev/null; then
+      echo "KEPT: $dest/$name is already there. Make sure it calls the repo's own $name hook."
+      continue
+    fi
+    rm -f "$dest/$name"
+    cp "$SRC/run-local-hook" "$dest/$name"
+    chmod +x "$dest/$name"
+  done
+}
+
 case "$MODE" in
   global)
     DEST="${XDG_CONFIG_HOME:-$HOME/.config}/git-hooks"
     install_files "$DEST"
+    install_pass_through "$DEST"
     cur="$(git config --global --get core.hooksPath || true)"
     if [ -n "$cur" ] && [ "$cur" != "$DEST" ]; then
       echo "NOTE: global core.hooksPath is already '$cur' — NOT overwriting."
