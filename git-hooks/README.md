@@ -21,7 +21,7 @@ owns it.
   calling `claude`, so it always bills the subscription, never a metered API key.
   (If you'd rather use an API key, comment out that one line in
   `claude-review-run.sh`.)
-- git, bash. macOS (`osascript`) or Linux (`notify-send`) for desktop
+- git, bash, Python 3. macOS (`osascript`) or Linux (`notify-send`) for desktop
   notifications — optional; the review is always written to a file regardless.
 
 ## Install
@@ -37,6 +37,34 @@ owns it.
 ./install.sh --uninstall
 ```
 
+## Allow reviews
+
+Reviews are off until you write an allow list. It is yours, not the repository's, and lives at
+`${CLAUDE_REVIEW_ALLOW:-${XDG_CONFIG_HOME:-$HOME/.config}/claude-review/allow.txt}`.
+The reviewer receives the commit diff and can read surrounding repository files,
+plus any configured hints. The runner unsets `ANTHROPIC_API_KEY`, so this goes
+through the Claude account signed in on this machine. Check that the account is
+approved for the code before listing a repository.
+
+Write one pattern per line. Blank lines and lines starting with `#` are ignored. Any
+other line that is not a path or `host/owner/repo` turns all reviews off and says so.
+Remote patterns such as `github.com/owner/repo` and `github.com/owner/*` match
+normalized host/owner/repo names, ignoring case. An owner wildcard also covers
+that owner's client repositories unless you deny them. Prefix a pattern with `!`
+to deny it; a matching deny always wins, and a denied folder covers everything
+under it, worktrees and submodules included. A remote that uses an ssh host alias
+cannot be checked against remote denies, so any such deny turns it off. A pattern starting with `/` matches
+the real main-checkout path as a shell glob (`*` also crosses `/`), including from a
+linked worktree. A submodule has no main checkout, so only its remotes can allow it. The list may
+be a symlink into your own dotfiles repository.
+
+Every fetch and push URL must match an allow pattern. A path allow can cover
+unlisted remotes, but no remote or path may match a deny. A repository with no
+remotes requires a path allow. Missing, empty or unreadable lists and unparseable
+remotes deny review. `REVIEW=1` and repository configuration cannot grant access.
+The hook reports the list and a path line to add when a triggered review is
+blocked; remove matching denies and fix unparseable remotes as needed.
+
 ## How it works
 
 On each commit, `post-commit`:
@@ -50,7 +78,7 @@ On each commit, `post-commit`:
    A commit that adds or edits the committed `.claude-review.conf` is always
    reviewed, unless the config it replaces had already disabled reviews. So
    the commit that sets `enabled = false` or narrows `paths` is reviewed too.
-4. Launches the review detached. The commit returns instantly; the review lands
+4. Checks the external allow list, then launches the review detached. The commit returns instantly; the review lands
    in `<git-dir>/last-review.md` (~15–90s later) with a desktop notification.
 
 Read the latest review:

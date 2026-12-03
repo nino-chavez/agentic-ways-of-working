@@ -36,7 +36,11 @@ pass=0; fail=0
 
 setup() {                       # $1 = stub body for `claude`
   TMP="$(mktemp -d)"
-  mkdir -p "$TMP/bin" "$TMP/repo"
+  TMP="$(cd "$TMP" && pwd -P)"
+  mkdir -p "$TMP/bin" "$TMP/repo" "$TMP/home"
+  export HOME="$TMP/home" XDG_CONFIG_HOME="$TMP/home/config"
+  export CLAUDE_REVIEW_ALLOW="$TMP/allow.txt"
+  printf "%s\n" "$TMP/repo" > "$CLAUDE_REVIEW_ALLOW"
   printf '%s\n' '#!/usr/bin/env bash' "$1" > "$TMP/bin/claude"
   # Record notifications instead of showing them.
   printf '%s\n' '#!/usr/bin/env bash' 'printf "%s\n" "$*" >> "$NOTIFY_LOG"' \
@@ -136,6 +140,131 @@ check_kept_history() {          # name, verdict, expected exit
   fi
   _assert_eq "$1" "$GOT" "kept" "history.tsv and saved review" "$3"
 }
+
+echo "claude-review-run.sh - permission"
+setup 'echo called >> "$TMP/called"; echo "VERDICT: PASS"'
+export TMP
+check_denied() {
+  rm -f "$TMP/called"
+  printf 'old review\n' > "$TMP/repo/.git/last-review.md"
+  _run
+  if [ "$RC" -ne 0 ] && [ ! -e "$TMP/called" ] && [ "$(cat "$TMP/repo/.git/last-review.md")" = 'old review' ] && [[ "$ERR" == *"$CLAUDE_REVIEW_ALLOW"* ]]; then
+    echo "  PASS  $1"; pass=$((pass+1))
+  else
+    echo "  FAIL  $1"; fail=$((fail+1))
+  fi
+}
+printf 'github.com/owner/*\n' > "$CLAUDE_REVIEW_ALLOW"
+git -C "$TMP/repo" remote add origin https://github.com/other/repo.git
+REVIEW=1 check_denied "force cannot allow another owner"
+git -C "$TMP/repo" remote set-url origin https://github.com/owner/repo.git
+git -C "$TMP/repo" remote add extra https://github.com/other/repo.git
+check_denied "all remotes must be allowed"
+git -C "$TMP/repo" remote remove extra
+printf 'github.com/owner/*\n!github.com/owner/repo\n' > "$CLAUDE_REVIEW_ALLOW"
+check_denied "deny beats wildcard"
+rm "$CLAUDE_REVIEW_ALLOW"
+check_denied "missing list denies"
+printf 'github.com/owner/*\n' > "$CLAUDE_REVIEW_ALLOW"
+git -C "$TMP/repo" remote set-url origin https://github.com/owner-evil/x
+check_denied "owner lookalike denies"
+git -C "$TMP/repo" remote set-url origin https://evil.com/github.com/owner/x
+check_denied "host lookalike denies"
+git -C "$TMP/repo" remote set-url origin 'ssh://user:secret@GITHUB.COM:2222/owner/repo.git/'
+_run
+_assert_eq "normalized ssh remote is allowed" "$RC" 0 "exit" 0
+git -C "$TMP/repo" remote set-url --push origin https://github.com/other/repo.git
+check_denied "unlisted push URL denies"
+git -C "$TMP/repo" remote set-url --delete --push origin https://github.com/other/repo.git
+git -C "$TMP/repo" remote set-url origin short:owner/repo
+git -C "$TMP/repo" config url.https://github.com/.insteadOf short:
+_run
+_assert_eq "insteadOf remote is allowed" "$RC" 0 "exit" 0
+git -C "$TMP/repo" remote set-url origin /local/path
+printf '%s\n' "$TMP/repo" > "$CLAUDE_REVIEW_ALLOW"
+check_denied "path allow cannot bypass an unparseable remote"
+git -C "$TMP/repo" remote remove origin
+git -C "$TMP/repo" worktree add -q -b permission-test "$TMP/worktree"
+PATH="$TMP/bin:$PATH" bash "$RUNNER" "$TMP/worktree" "$SHA" >/dev/null 2>"$TMP/stderr"
+RC=$?
+_assert_eq "main path allows linked worktree" "$RC" 0 "exit" 0
+git -C "$TMP/repo" worktree remove --force "$TMP/worktree"
+printf '%s\n!%s\n' "$TMP/repo" "$TMP/repo" > "$CLAUDE_REVIEW_ALLOW"
+check_denied "path deny wins"
+# A hook exports GIT_DIR; another repo's must not answer for this one.
+git init -q "$TMP/other"; git -C "$TMP/other" remote add origin https://github.com/owner/ok.git
+git -C "$TMP/repo" remote add origin https://github.com/client/app.git
+printf 'github.com/owner/*\n' > "$CLAUDE_REVIEW_ALLOW"
+git init -q "$TMP/other/client"; git -C "$TMP/other/client" remote add origin https://github.com/client/app.git
+mkdir "$TMP/other/client/src"
+git -C "$TMP/other/client" -c user.name=t -c user.email=t@t -c core.hooksPath=/dev/null commit -q --allow-empty -m x
+rm -f "$TMP/called"
+(cd "$TMP/other/client/src" && PATH="$TMP/bin:$PATH" bash "$RUNNER" .. HEAD >/dev/null 2>&1)
+if [ -e "$TMP/called" ]; then
+  echo "  FAIL  a relative path is judged where it is reviewed"; fail=$((fail+1))
+else
+  echo "  PASS  a relative path is judged where it is reviewed"; pass=$((pass+1))
+fi
+git -C "$TMP/other" -c user.name=t -c user.email=t@t -c core.hooksPath=/dev/null commit -q --allow-empty -m x
+(cd "$TMP" && PATH="$TMP/bin:$PATH" bash "$RUNNER" other HEAD >/dev/null 2>&1)
+if [ -e "$TMP/called" ]; then
+  echo "  PASS  a relative path to an allowed repo runs"; pass=$((pass+1))
+else
+  echo "  FAIL  a relative path to an allowed repo runs"; fail=$((fail+1))
+fi
+git -C "$TMP/other" remote set-url origin git@work-alias:client/app.git
+printf '%s/*\n!github.com/client/*\n' "$TMP" > "$CLAUDE_REVIEW_ALLOW"
+if bash "$RUNNER" --allowed "$TMP/other" 2>/dev/null; then
+  echo "  FAIL  an ssh alias cannot hide a denied host"; fail=$((fail+1))
+else
+  echo "  PASS  an ssh alias cannot hide a denied host"; pass=$((pass+1))
+fi
+git -C "$TMP/other" remote set-url origin https://github.com/owner/ok.git
+ln -s "$TMP" "$TMP/alias"
+for deny in "$TMP/alias/other" "$TMP/alias/oth*" "$TMP/alias/*" "$(printf %s "$TMP/OTHER")"; do
+  printf 'github.com/owner/*\n!%s\n' "$deny" > "$CLAUDE_REVIEW_ALLOW"
+  if bash "$RUNNER" --allowed "$TMP/other" 2>/dev/null; then
+    echo "  FAIL  a deny typed through a symlink denies: $deny"; fail=$((fail+1))
+  else
+    echo "  PASS  a deny typed through a symlink denies"; pass=$((pass+1))
+  fi
+done
+printf 'github.com/owner/*\n' > "$CLAUDE_REVIEW_ALLOW"
+printf 'import os\nos._exit(0)\n' > "$TMP/repo/fnmatch.py"
+if (cd "$TMP/repo" && PYTHONPATH="$TMP/repo" bash "$RUNNER" --allowed "$TMP/repo" 2>/dev/null); then
+  echo "  FAIL  a module in the repo cannot approve it"; fail=$((fail+1))
+else
+  echo "  PASS  a module in the repo cannot approve it"; pass=$((pass+1))
+fi
+rm "$TMP/repo/fnmatch.py"
+rm -f "$TMP/called"
+(cd "$TMP/other" && git -c user.name=t -c user.email=t@t -c core.hooksPath=/dev/null commit -q --allow-empty -m x)
+if PATH="$TMP/bin:$PATH" GIT_DIR="$TMP/repo/.git" bash "$RUNNER" "$TMP/other" "$SHA" >/dev/null 2>&1; [ -e "$TMP/called" ]; then
+  echo "  FAIL  permission for one repo cannot send another's commit"; fail=$((fail+1))
+else
+  echo "  PASS  permission for one repo cannot send another's commit"; pass=$((pass+1))
+fi
+for bad in '!~/clients' '!https://github.com/client/app' '!github.com/client/app.git' 'github.com/client' "!$TMP/repo # under NDA"; do
+  printf 'github.com/owner/*\n%s\n' "$bad" > "$CLAUDE_REVIEW_ALLOW"
+  if bash "$RUNNER" --allowed "$TMP/other" 2>/dev/null; then
+    echo "  FAIL  a line that can never match turns reviews off: $bad"; fail=$((fail+1))
+  else
+    echo "  PASS  a line that can never match turns reviews off"; pass=$((pass+1))
+  fi
+done
+printf 'github.com/owner/*\n! github.com/owner/ok\n' > "$CLAUDE_REVIEW_ALLOW"
+if bash "$RUNNER" --allowed "$TMP/other" 2>/dev/null; then
+  echo "  FAIL  a space after ! still denies"; fail=$((fail+1))
+else
+  echo "  PASS  a space after ! still denies"; pass=$((pass+1))
+fi
+printf 'github.com/owner/*\n' > "$CLAUDE_REVIEW_ALLOW"
+if GIT_DIR="$TMP/other/.git" bash "$RUNNER" --allowed "$TMP/repo"; then
+  echo "  FAIL  an inherited GIT_DIR cannot lend permission"; fail=$((fail+1))
+else
+  echo "  PASS  an inherited GIT_DIR cannot lend permission"; pass=$((pass+1))
+fi
+teardown
 
 echo "claude-review-run.sh — failure signalling"
 
