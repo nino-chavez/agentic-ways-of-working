@@ -18,7 +18,8 @@ records, so a multi-GB corpus finishes in a minute or two. No dependencies.
 
 ## The numbers that matter
 
-**Replay multiplier** — cache reads ÷ tokens written. The API is stateless:
+**Replay multiplier** — cache reads ÷ tokens written. This is a token ratio,
+not a cost ratio. The API is stateless:
 every tool call replays the whole conversation, so a payload's true cost is its
 size × the API calls that follow it in the session. This makes session cost
 roughly quadratic in turn count, which is why the biggest lever is almost never
@@ -26,7 +27,13 @@ payload trimming — it's session hygiene (`/clear` between serial tasks, ending
 sessions instead of idling them) and delegating exploration to subagents whose
 context dies with them.
 
-**Redundant re-read rate** — same file, same session, unchanged content.
+**Repeat reads of a path** — every Read after the first for a path in one
+agent context. This is the old broad counter, not evidence that content was
+unchanged.
+
+**Redundant re-reads** — same agent context, path, offset/limit and returned
+content, with no different result for that range in between. Failed reads and
+the harness's "unchanged" stub are not redundant; stubs have their own count.
 A high rate is usually a *symptom* of long sessions: compaction drops tool
 results, the agent re-reads what it lost, context grows, compaction again.
 Fix the session length; add friction at the re-read
@@ -43,6 +50,12 @@ price and happen on TTL expiry (5 min idle) and on every subagent spawn. A high
 ratio means fat sessions being resumed after idle gaps: each resume rewrites
 the entire context at premium rate.
 
+**Input cost in fresh-input units** — the report also weights input at 1×,
+5-minute cache writes at 1.25×, 1-hour cache writes at 2× when the log splits
+them, and cache reads at 0.1×. Output is excluded. These ratios are explicit
+assumptions in `tools/token-audit.py`; update that one block if provider
+pricing changes. The report prints no dollar figure.
+
 **Per-model spread** — caches are per-model. A mid-workflow model switch starts
 cold.
 
@@ -51,16 +64,30 @@ cold.
 Findings from the corpus this tool was built against (2,335 session files,
 529 sessions), as a calibration reference:
 
-- Replay multiplier: **41×**. Session length dominated everything else.
+- Replay multiplier: **41×** cache-read tokens per token written, not dollars.
+  Cached reads are billed at a fraction of the input price.
 - The suspected offender — web fetches dumping raw HTML — was **innocent**:
   0 of 873 fetches contained raw HTML (the harness already filters them).
 - Images were 78% of Read bytes; screenshots were captured full-page at full
   resolution and re-captured/re-read 25×+ per design-loop session.
-- 50% of all Reads were redundant (worst single case: one file, 184 reads,
-  one session) — compaction-driven.
+- **50% of all Reads** were repeat reads of a path under the old counter
+  (worst single case: one file, 184 reads, one session). That counter called a
+  file redundant even when it had changed in between.
 - Hook-injected context, suspected of bloat, measured under 0.5% of cache
   reads: injection *position* (stable prefix / appended) matters more than
   injection size.
+
+**Measured again on 2026-12-03** with the corrected counters (2,977 files, a
+different 60 days, after the guards below were in use):
+
+- 72× tokens replayed per token written. In money that is **4.7×**: all input
+  cost against the cost of sending each token once, because a cached read is
+  billed at a tenth.
+- 26% of Reads repeated a path. **9% were redundant**, and they carried 3% of
+  the characters Read returned. The old "50%" overstated the waste.
+- Before this date the tool also counted one API call once per content block it
+  was logged under, so its absolute token totals were too high (2.7× on a
+  three-day sample). Both sides of the replay ratio carried that error.
 
 Three of four hypotheses held only after inversion. Measure first; build
 guards second.
