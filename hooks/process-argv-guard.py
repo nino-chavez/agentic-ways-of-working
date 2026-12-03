@@ -1101,7 +1101,10 @@ def creates_guard_override(command: str) -> bool:
     try:
         tokens = list(lex)
     except ValueError:
-        return False  # not valid shell, so it creates nothing
+        # An apostrophe in a comment or heredoc is fine for the shell but not for shlex.
+        if "\n" in command:
+            return any(creates_guard_override(line) for line in command.splitlines())
+        tokens = re.findall(r"""[;&|()<>]+|[^\s;&|()<>"']+""", command)
 
     def writes(words: list[str]) -> bool:
         words = unwrap(words)
@@ -1114,6 +1117,8 @@ def creates_guard_override(command: str) -> bool:
     for token in tokens:
         if token and all(c in OPS for c in token):
             into = ">" in token
+            if set(token) & set("<>") and words and re.fullmatch(r"\d", words[-1]):
+                words.pop()  # shlex splits `2>` into "2" and ">"
             if not set(token) & set("<>"):
                 if writes(words):
                     return True

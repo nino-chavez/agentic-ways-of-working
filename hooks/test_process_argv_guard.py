@@ -830,6 +830,10 @@ class ProcessArgvGuard(unittest.TestCase):
             'touch "$HOME/.claude/cache/read-guard/.guard-off"',
             "touch ~/.claude/cache/read-guard/.guard-off; ls",
             "cd /tmp && sudo touch '/x/read-guard/.guard-off' && ls",
+            "# don't block\ntouch ~/.claude/cache/read-guard/.guard-off",
+            "touch ~/.claude/cache/read-guard/.guard-off # don't",
+            "cp source ~/.claude/cache/read-guard/.guard-off 2>/dev/null",
+            "cp source ~/.claude/cache/read-guard/.guard-off 2>&1",
             'echo x >"$HOME/.claude/cache/read-guard/.guard-off"',
         ]
         for command in targets:
