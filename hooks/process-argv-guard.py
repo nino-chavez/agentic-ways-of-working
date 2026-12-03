@@ -74,9 +74,7 @@ Escape hatch:
 """
 from __future__ import annotations
 
-import copy
 import fnmatch
-import itertools
 import json
 import os
 import re
@@ -107,15 +105,11 @@ Hit = tuple[str, str]  # (source, headline)
 
 MAX_DEPTH = 4
 OPS = ";&|()<>\n"
-HEREDOC = re.compile(r"((?<!<)<<-?\s*['\"]?(\w+)['\"]?)([^\n]*)\n(.*?)\n\s*\2\b", re.S)
+HEREDOC = re.compile(r"(<<-?\s*['\"]?(\w+)['\"]?)([^\n]*)\n(.*?)\n\s*\2\b", re.S)
 SUBST = re.compile(r"\$\(([^()]*)\)|`([^`]*)`")
 SINGLE_QUOTED = re.compile(r"'[^']*'")
-# Stands in for a substitution or heredoc that was cut out, so that it is analysed
-# where it stood. Each one is new: a private-use character no command line holds.
-MARK = re.compile("\ue000\\d+\ue000")
-MARK_NUMBERS = itertools.count()
+CUT = "_"  # stands in for a substitution that was cut out and analysed on its own
 TO_DEV_NULL = "\0stdout-to-dev-null"  # a word no command line can hold
-SUBSHELL, SUBSHELL_END = [["("]], [[")"]]
 ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 PROC_PATH = re.compile(r"^<?/proc/[^/\s]+/(cmdline|environ)$")
 
@@ -170,10 +164,6 @@ def base(word: str) -> str:
     return word.rsplit("/", 1)[-1]
 
 
-def new_mark() -> str:
-    return f"\ue000{next(MARK_NUMBERS)}\ue000"
-
-
 # --- parsing ---------------------------------------------------------------
 
 def after_quote(s: str, i: int) -> int:
@@ -205,9 +195,9 @@ def after_paren(s: str, i: int) -> int:
     raise ValueError("unbalanced parenthesis")
 
 
-def cut_substitutions(s: str, heredoc: bool = False) -> tuple[str, dict[str, str]]:
+def cut_substitutions(s: str, heredoc: bool = False) -> tuple[str, list[str]]:
     """Split a command into itself with every `$(...)`, backtick pair, `<(...)`
-    and `>(...)` replaced by a mark, and the command behind each mark. Single
+    and `>(...)` replaced by CUT, and the commands that were inside. Single
     quotes are data, an escaped `\\$(` or backtick is literal, and comments are
     dropped. A heredoc body has no quoting of its own. ValueError when a quote
     or parenthesis never closes.
@@ -215,7 +205,7 @@ def cut_substitutions(s: str, heredoc: bool = False) -> tuple[str, dict[str, str
     Cutting matters for what is left: in `launchctl print gui/$(id -u)/x | wc -l`
     the parentheses otherwise end the pipeline before `wc` is seen."""
     out: list[str] = []
-    inner: dict[str, str] = {}
+    inner: list[str] = []
     quoted = heredoc
     i = 0
     while i < len(s):
@@ -235,8 +225,8 @@ def cut_substitutions(s: str, heredoc: bool = False) -> tuple[str, dict[str, str
             continue
         if s.startswith("$(", i) or (not quoted and s[i:i + 2] in ("<(", ">(")):
             end = after_paren(s, i + 2)
-            out.append(new_mark())
-            inner[out[-1]] = s[i + 2:end - 1]
+            inner.append(s[i + 2:end - 1])
+            out.append(CUT)
             i = end
             continue
         if c == "`":
@@ -245,8 +235,8 @@ def cut_substitutions(s: str, heredoc: bool = False) -> tuple[str, dict[str, str
                 end += 2 if s[end] == "\\" else 1
             if end >= len(s):
                 raise ValueError("unbalanced backtick")
-            out.append(new_mark())
-            inner[out[-1]] = s[i + 1:end].replace("\\`", "`")
+            inner.append(s[i + 1:end].replace("\\`", "`"))
+            out.append(CUT)
             i = end + 1
             continue
         if c == '"' and not heredoc:
@@ -260,8 +250,7 @@ def pipelines(command: str) -> list[list[list[str]]]:
     """Pipelines -> stages -> words. Redirection operators and their targets are
     dropped, except that an input redirection target stays as a `<path` word so
     a /proc read through `<` is still seen, and a stage whose stdout ends up at
-    /dev/null carries TO_DEV_NULL. A subshell's parentheses are pipelines of their
-    own, SUBSHELL and SUBSHELL_END."""
+    /dev/null carries TO_DEV_NULL."""
     lex = shlex.shlex(command, posix=True, punctuation_chars=OPS)
     lex.whitespace = " \t\r"
     lex.whitespace_split = True
@@ -305,7 +294,6 @@ def pipelines(command: str) -> list[list[list[str]]]:
         else:
             stages.append(cur)
             out.append(stages)
-            out.extend([[c]] for c in t if c in "()")
             stages = []
         cur = []
         i += 1
@@ -360,21 +348,25 @@ def unwrap(words: list[str]) -> list[str]:
 
 # --- the live Codex config ---------------------------------------------------
 
+def bounded(values: list[str]) -> list[str]:
+    """At most 64 different values, the ones that can name the live config first."""
+    return sorted(dict.fromkeys(values), key=lambda v: not re.search(r"\.codex|config\.toml", v))[:64]
+
+
 class Scope:
-    """Where a relative path and a variable point, as far as one command says."""
+    """Where a relative path and a variable can point, as far as one command says.
+
+    Folders and values are only ever added. Which one holds at a given word depends
+    on subshells, branches, `case` patterns and child shells, and a wrong answer
+    there lets a read through (reviews of 0a28ecb and f6d6c97). Keeping them all
+    costs a denial when one line both visits ~/.codex and reads another folder's
+    config.toml by relative path; an absolute path clears it."""
 
     def __init__(self, cwd: object = "") -> None:
         self.home = str(Path.home())
         self.codex = os.path.join(self.home, ".codex")
-        self.cwd = cwd if isinstance(cwd, str) else ""
+        self.cwds = [cwd if isinstance(cwd, str) else ""]
         self.vars = {"HOME": [self.home], "CODEX_HOME": [self.codex]}
-        self.cut: dict[str, list[str]] = {}  # mark -> commands still to analyse
-
-    def child(self) -> Scope:
-        """For a shell of its own: what it changes is gone when it ends."""
-        new = copy.copy(self)  # `cut` stays shared, so each command is analysed once
-        new.vars = dict(self.vars)
-        return new
 
     def expand(self, word: str) -> list[str]:
         """The values a word can take. An unknown variable stays as written."""
@@ -382,7 +374,7 @@ class Scope:
         for name, known in self.vars.items():
             ref = re.compile(r"\$(?:%s\b|\{%s\})" % (name, name))
             if any(ref.search(v) for v in values):
-                values = [ref.sub(lambda _, k=k: k, v) for v in values for k in known][:32]
+                values = bounded([ref.sub(lambda _, k=k: k, v) for v in values for k in known])
         return values
 
     def note(self, words: list[str]) -> None:
@@ -390,23 +382,27 @@ class Scope:
         while words and words[0] in SHELL_KEYWORDS:
             words = words[1:]
         if words[:1] == ["for"] and words[2:3] == ["in"]:
-            self.vars[words[1]] = [v for w in words[3:] for v in self.expand(w)][:32] or [""]
+            self.add(words[1], [v for w in words[3:] for v in self.expand(w)])
         elif words[:1] == ["cd"]:
             for w in words[1:]:
                 if not w.startswith("-"):
-                    self.cwd = os.path.join(self.cwd, self.expand(w)[0])
+                    went = [os.path.normpath(os.path.join(c, v)) for c in self.cwds for v in self.expand(w)]
+                    self.cwds = bounded(went + self.cwds)
                     break
         else:
             for w in words[1:] if words[:1] in (["export"], ["local"], ["readonly"]) else words:
                 name, eq, value = w.partition("=")
                 if not (eq and name.isidentifier()):
                     break
-                self.vars[name] = self.expand(value)
+                self.add(name, self.expand(value))
+
+    def add(self, name: str, values: list[str]) -> None:
+        self.vars[name] = bounded(values + self.vars.get(name, [])) or [""]
 
     def paths(self, word: str) -> list[str]:
         word = word.strip("\"'")
         word = re.sub(r"\{[^{}]*\bconfig\.toml\b[^{}]*\}", "config.toml", word)  # {a,config.toml}
-        return [os.path.normpath(os.path.join(self.cwd, v)) for v in self.expand(word) if v]
+        return [os.path.normpath(os.path.join(c, v)) for v in self.expand(word) if v for c in self.cwds]
 
     def is_live_config(self, word: str) -> bool:
         for path in self.paths(word):
@@ -422,7 +418,7 @@ class Scope:
                 # Copies that bootstrap backs up, or a folder only the shell knows.
                 if folder.startswith(os.path.join(self.home, ".local", "state") + os.sep):
                     return True
-                if "$" in folder or MARK.search(folder):
+                if "$" in folder or CUT in folder.split("/"):
                     return True
         return False
 
@@ -688,11 +684,11 @@ def stage_leak(words: list[str], depth: int, scope: Scope, piped: bool) -> Hit |
     if name in SHELLS:
         for a in args:
             if a.startswith("<<<"):  # bash <<< 'ps aux'
-                return analyze(a[3:], depth + 1, scope.child())
+                return analyze(a[3:], depth + 1, scope)
         for k, a in enumerate(args):
             if a.startswith("-") and not a.startswith("--") and "c" in a[1:]:
                 if k + 1 < len(args):
-                    return analyze(args[k + 1], depth + 1, scope.child())
+                    return analyze(args[k + 1], depth + 1, scope)
                 return None
         return None
     if name == "eval":
@@ -717,7 +713,7 @@ def heredoc_to_shell(command: str, m: re.Match) -> bool:
     return False
 
 
-def substitutions(command: str, heredoc: bool = False) -> tuple[str, dict[str, str]]:
+def substitutions(command: str, heredoc: bool = False) -> tuple[str, list[str]]:
     """Command substitutions run even inside double quotes; single quotes are data.
     An escaped backtick or \\$( is literal text, not a substitution: a commit
     message quoting `ps aux | grep` in double quotes was denied (2026-10-07)."""
@@ -726,41 +722,24 @@ def substitutions(command: str, heredoc: bool = False) -> tuple[str, dict[str, s
     except ValueError:  # a quote or parenthesis never closes: take what can be found
         scan = re.sub(r"\\[`$]", "", SINGLE_QUOTED.sub("''", command))
         return (re.sub(r"(?<!\\)`", " ; ", command),
-                {new_mark(): m.group(1) or m.group(2) or "" for m in SUBST.finditer(scan)})
-
-
-def analyze_cut(marks: list[str], depth: int, scope: Scope) -> Hit | None:
-    for mark in marks:
-        for command in scope.cut.pop(mark, []):
-            hit = analyze(command, depth + 1, scope.child())
-            if hit:
-                return hit
-    return None
+                [m.group(1) or m.group(2) or "" for m in SUBST.finditer(scan)])
 
 
 def analyze(command: str, depth: int, scope: Scope) -> Hit | None:
     if depth > MAX_DEPTH or not command.strip():
         return None
     command = re.sub(r"\\\r?\n", " ", command)
-    marks: list[str] = []
-
-    def cut_heredoc(m: re.Match) -> str:
-        body, runs = m.group(4), []
+    inners: list[str] = []
+    for m in HEREDOC.finditer(command):
         if not re.search(r"['\"]", m.group(1)):
             # An unquoted delimiter still runs $(...) and backticks in the body.
-            runs += substitutions(body, heredoc=True)[1].values()
+            inners += substitutions(m.group(4), heredoc=True)[1]
         if heredoc_to_shell(command, m):
-            runs.append(body)
-        marks.append(new_mark())
-        scope.cut[marks[-1]] = runs
-        return m.group(1) + marks[-1] + m.group(3)
+            inners.append(m.group(4))
+    command = HEREDOC.sub(r"\1\3", command)
 
-    command = HEREDOC.sub(cut_heredoc, command)
-
-    flat, inner = substitutions(command)
-    for mark, text in inner.items():
-        marks.append(mark)
-        scope.cut[mark] = [text]
+    flat, cut = substitutions(command)
+    inners += cut
     try:
         parsed = pipelines(flat)
     except ValueError:
@@ -770,28 +749,19 @@ def analyze(command: str, depth: int, scope: Scope) -> Hit | None:
         except ValueError:
             parsed = crude_pipelines(stripped)
 
-    outside: list[Scope] = []
     for stages in parsed:
-        if stages == SUBSHELL:
-            outside.append(scope.child())
-            continue
-        if stages == SUBSHELL_END:
-            if outside:  # a `case` pattern closes one that never opened
-                scope.cwd, scope.vars = outside[-1].cwd, outside.pop().vars
-            continue
-        # The shell runs these first, in the folder and with the variables of now.
-        hit = analyze_cut(MARK.findall(" ".join(w for s in stages for w in s)), depth, scope)
-        if hit:
-            return hit
         for k, words in enumerate(stages):
             hit = stage_leak(words, depth, scope, piped=k > 0)
             if hit and TO_DEV_NULL not in words and not any(
                     sanitizes(later, hit[0]) for later in stages[k + 1:]):
                 return hit
-        if len(stages) == 1:  # each stage of a longer one is a shell of its own
-            scope.note(stages[0])
-    # Whatever stood where no word is kept, such as the target of a redirection.
-    return analyze_cut(marks, depth, scope)
+        scope.note(stages[0])
+    # After the outer commands, so every folder and path the line sets is known.
+    for inner in inners:
+        hit = analyze(inner, depth + 1, scope)
+        if hit:
+            return hit
+    return None
 
 
 def exec_commands(code: str) -> list[str]:

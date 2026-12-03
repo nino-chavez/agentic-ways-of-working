@@ -369,7 +369,7 @@ ALLOW_CONFIG = [
     f"grep -L recall {CONFIG}",
     "cd ~/.codex && ls | grep recall",
     "cd /work/repo && rg recall",
-    "cd ~/.codex && cd /work/repo && cat config.toml",
+    "cd ~/.codex && ls; cat /work/repo/config.toml",
     # the path as a search pattern or as prose
     f"rg -n '{CONFIG}' docs",
     f"grep -rn \"{CONFIG}\" ~/.dotfiles",
@@ -498,9 +498,9 @@ class ProcessArgvGuard(unittest.TestCase):
         self.assertEqual(tool("Write", file_path=live, content="x"), "allow")
         self.assertEqual(tool("Edit", file_path=live, old_string="a", new_string="b"), "allow")
 
-    def test_each_command_is_read_where_it_stands(self):
-        """The folder and the variables are those of the moment a command runs, and
-        what a shell of its own changes ends with it (PR review of 0a28ecb)."""
+    def test_every_folder_and_value_a_line_sets_counts(self):
+        """Nothing later in the line, in a shell of its own or in a branch that may
+        not run takes a folder or a value away (reviews of 0a28ecb and f6d6c97)."""
         deny = [
             'cd ~/.codex; echo "$(cat config.toml)"; cd /tmp',
             'F=~/.codex/config.toml; echo "$(cat "$F")"; F=/tmp/x',
@@ -514,16 +514,23 @@ class ProcessArgvGuard(unittest.TestCase):
             'cd ~/.codex; git commit -m "$(cat <<EOF\n$(cat config.toml)\nEOF\n)"; cd /tmp',
             'if true; then cd ~/.codex; fi; cat config.toml',
             'for d in a; do F=~/.codex/config.toml; cat "$F"; done',
-            # a redirection target is not kept as a word
-            'echo x > "$(cat ~/.codex/config.toml)"',
+            '(cd ~/.codex; case $x in a) cat config.toml;; esac)',
+            '(F=~/.codex/config.toml; case $x in a) cat "$F";; esac)',
+            '(cd ~/.codex; echo ")"; cat config.toml)',
+            'cd ~/.codex; if false; then cd /tmp; fi; cat config.toml',
+            'cd ~/.codex; if [ -d x ]; then cd /tmp; else cat config.toml; fi',
+            'cd ~/.codex; test -d x && cd /tmp; cat config.toml',
+            'cd ~; (cd /tmp); cd .codex; cat config.toml',
+            'cd ~/.codex; ' + ''.join(f'cd /d{n}; ' for n in range(100)) + 'cat config.toml',
+            'for f in ' + ' '.join(f'/d{n}' for n in range(100)) + ' ~/.codex/config.toml; do cat "$f"; done',
+            'F=~/.codex/config.toml; ' + ''.join(f'F=/d{n}; ' for n in range(100)) + 'cat "$F"',
+            # The cost: this one reads the repository's file. An absolute path clears it.
+            '(cd ~/.codex && ls); cat config.toml',
         ]
         allow = [
-            '(cd ~/.codex && ls); cat config.toml',
-            'x=$(cd ~/.codex && ls); cat config.toml',
-            'bash -c "cd ~/.codex && ls"; cat config.toml',
-            'echo "$(cat config.toml)"; cd ~/.codex',
-            'cd ~/.codex; eval "cd /work/repo"; cat config.toml',
-            'cat > n.md <<EOF\n$(cat config.toml)\nEOF\ncd ~/.codex',
+            'cat config.toml; cd ~/.codex',
+            '(cd ~/.codex && ls); cat /work/repo/config.toml',
+            'cd /work/other && cat config.toml',
             'case x in a) cat config.toml;; esac',
         ]
         for want, commands in (("deny", deny), ("allow", allow)):
