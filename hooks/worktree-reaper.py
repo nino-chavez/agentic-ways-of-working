@@ -1253,12 +1253,13 @@ def main() -> None:
     path = next((a for a in sys.argv[2:] if not a.startswith("-")), os.getcwd())
     # Acting needs every word to be understood: --report-only, a mistyped flag or
     # any other WORKTREE_REAPER_MODE all mean report.
-    acting = (os.environ.get("WORKTREE_REAPER_MODE") in (None, "reap")
+    acting = (os.environ.get("WORKTREE_REAPER_MODE") in (None, "reap") and len(sys.argv) <= 3
               and not any(a.startswith("-") for a in sys.argv[2:]))
     if mode == "reap":
         cmd_reap(read_payload(log), report_only=not acting)
     elif mode == "closeout":
-        cmd_closeout(read_payload(log_closeout), report_only=not acting)
+        # It closes the session's own worktree, so a path or any other word is a mistake.
+        cmd_closeout(read_payload(log_closeout), report_only=not acting or len(sys.argv) > 2)
     elif mode == "reap-now" and acting:
         cmd_reap({"cwd": path}, now=True)
     else:

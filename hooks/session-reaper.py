@@ -785,8 +785,10 @@ def _is_orphan_launcher(command: str) -> bool:
     name = os.path.basename(tokens[0]).lstrip("-").lower()
     if name in JS_RUNTIMES:
         # `node supervisor.js` is somebody's process manager; `node .../npm-cli.js` is npm.
-        script = next((t for t in tokens[1:] if not t.startswith("-")), "")
-        return (name == "bun" and script in {"run", "x"}) or bool(PACKAGE_MANAGER_SCRIPT_RE.search(script))
+        words = [t for t in tokens[1:] if not t.startswith("-")] + ["", ""]
+        if name == "bun" and words[0] in {"run", "x"}:  # a package script, unless it names a file
+            return not re.search(r"/|\.[cm]?[jt]sx?$", words[1])
+        return bool(PACKAGE_MANAGER_SCRIPT_RE.search(words[0]))
     if name in ORPHAN_LAUNCHERS:
         return True
     if name not in SHELL_LAUNCHERS:
@@ -2105,7 +2107,7 @@ def main() -> None:
     path = next((a for a in sys.argv[2:] if not a.startswith("-")), os.getcwd())
     # Acting needs every word to be understood: --report-only, a mistyped flag or
     # any other SESSION_REAPER_MODE all mean report.
-    acting = (os.environ.get("SESSION_REAPER_MODE") in (None, "reap")
+    acting = (os.environ.get("SESSION_REAPER_MODE") in (None, "reap") and len(sys.argv) <= 3
               and not any(a.startswith("-") for a in sys.argv[2:]))
     if mode == "reap":
         cmd_reap(read_payload(), report_only=not acting)

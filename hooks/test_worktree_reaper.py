@@ -638,6 +638,10 @@ class ReportOnlyTests(_RepoFixture):
             self.closeout(worktree)
         self.assertTrue(worktree.exists())
         self.assertIn("action=would-remove", self.log.read_text(encoding="utf-8"))
+        subprocess.run([sys.executable, str(SCRIPT), "closeout", "report"], cwd=worktree, check=True, text=True,
+                       capture_output=True, input=json.dumps({"cwd": str(worktree)}), timeout=CHILD_TIMEOUT_SECONDS,
+                       env={**os.environ, "WORKTREE_REAPER_LOG": str(self.log)})
+        self.assertTrue(worktree.exists(), "an extra word is not permission")
         self.closeout(worktree)
         self.assertFalse(worktree.exists(), "the same worktree goes when it may act")
 

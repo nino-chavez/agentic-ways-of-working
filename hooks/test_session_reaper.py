@@ -655,6 +655,7 @@ class DevServerPlanTests(_RepoFixture):
         for name, ancestor in (
             ("tmux", "tmux: server"),
             ("node-supervisor", "node /srv/my-supervisor.js"),
+            ("bun-supervisor", "bun run /srv/supervisor.ts"),
             ("vscode", "/Applications/Visual Studio Code.app/Contents/MacOS/Electron"),
             ("sshd", "sshd: user@ttys001"),
         ):
