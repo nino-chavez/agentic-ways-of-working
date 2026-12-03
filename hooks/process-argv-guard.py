@@ -838,30 +838,73 @@ def secret_reader(name: str, args: list[str]) -> tuple[str, str] | None:
     return None
 
 
+def jq_program(args: list[str]) -> str:
+    """The program among jq's arguments; "." (print it all) when it is in a file."""
+    rest = iter(args)
+    for a in rest:
+        if a in ("--arg", "--argjson", "--slurpfile", "--rawfile"):
+            next(rest, None), next(rest, None)
+        elif a == "--indent":
+            next(rest, None)
+        elif a == "--from-file" or re.fullmatch(r"-[A-Za-z]*f[A-Za-z]*", a):
+            return "."
+        elif not a.startswith("-"):
+            return a
+    return "."
+
+
+def jq_without_text(program: str) -> str:
+    r"""Each string becomes what it interpolates: `"\(.label): x"` -> `0(.label)`.
+    ValueError when a quote or parenthesis never closes."""
+    out, i, quoted = [], 0, False
+    while i < len(program):
+        if quoted and program.startswith("\\(", i):
+            end = after_paren(program, i + 2)
+            out.append("(" + jq_without_text(program[i + 2:end - 1]) + ")")
+            i = end
+        elif quoted and program[i] == "\\":
+            i += 2
+        else:
+            if program[i] == '"':
+                quoted = not quoted
+                out.append("0" if quoted else "")
+            elif not quoted:
+                out.append(program[i])
+            i += 1
+    if quoted:
+        raise ValueError("unbalanced quote")
+    return "".join(out)
+
+
+# Where a jq expression begins, its input may still be the whole item or a whole
+# field, so it has to pick something out of it: `.name`, an object, a list.
+JQ_BEGINS = re.compile(r"(?:^|[(\[,:+]|//|\b(?:then|else)\b)\s*(?=\S)")
+JQ_PICKS = re.compile(r"\.[A-Za-z_]|[\[({)\]}$0-9]|(?:if|length|keys|null|true|false|empty)\b|[A-Za-z_]\w*\s*[,}:]")
+JQ_FIELDS = re.compile(r"\.fields\b(?:\[[^\]]*\])?\??|\bfields(?=\s*[,}])")
+JQ_FIELDS_PICKED = re.compile(r"\s*\|?\s*(?:\[|\(|map\()*\s*(?:\.[A-Za-z_]|[{0]|if\b|length\b)")
+
+
 def jq_prints_values(args: list[str]) -> bool:
-    """False when a jq program run on a 1Password item prints names, lengths or
-    plain fields only. What `select(...)` tests is not printed."""
-    program = next((a for a in args if not a.startswith("-")), ".")
-    while True:
-        start = re.search(r"\bselect\(", program)
-        if not start:
-            break
-        try:
+    """False only when a jq program run on a 1Password item plainly prints names,
+    lengths or plain fields. What `select(...)` tests is not printed."""
+    program = jq_program(args)
+    try:
+        while start := re.search(r"\bselect\(", program):
             end = after_paren(program, start.end())
-        except ValueError:
-            return True
-        test = program[start.end():end - 1]
-        plain = (re.fullmatch(f"{PLAIN_TEST}(?:or{PLAIN_TEST})*", test)
-                 and set(re.findall(PLAIN_TEST, test)) <= PLAIN_FIELDS)
-        program = program[:start.start()] + (PLAIN if plain else ".") + program[end:]
-    program = re.sub(PLAIN + r"\s*\|\s*\.value\b", '""', program).replace(PLAIN, ".")
-    program = re.sub(r'\.value\s*(//\s*"")?\s*\)?\s*\|\s*length\b', "", program)
-    if re.search(r"\bvalue\b", program):
+            test = program[start.end():end - 1]
+            plain = (re.fullmatch(f"{PLAIN_TEST}(?:or{PLAIN_TEST})*", test)
+                     and set(re.findall(PLAIN_TEST, test)) <= PLAIN_FIELDS)
+            program = program[:start.start()] + (PLAIN if plain else ".") + program[end:]
+        program = jq_without_text(program)
+    except ValueError:
         return True
-    # The whole item or whole fields: nothing picks a name out of them.
+    program = re.sub(PLAIN + r"\s*\|\s*\.value\b", "0", program).replace(PLAIN, ".")
+    program = re.sub(r"\.value\s*(//\s*0)?\s*\)?\s*\|\s*length\b", "0", program)
     program = re.sub(r"\bmap\(\s*\.\s*\)", ".", program)
-    program = re.sub(r"\|\s*\.\s*(?=$|[|,)}\]])", "", program)
-    return bool(re.search(r"(^|[\[({,:|])\s*(\.|\.?fields(\[\d*\])?\??)\s*($|[,)}\]])", program))
+    program = re.sub(r"\|\s*\.\s*(?=$|[|,)}\]])", "", program)  # a select(...) step
+    return (re.search(r"\bvalue\b|\.\.|\.\s*(?:$|[|,)}\]])", program) is not None
+            or any(not JQ_PICKS.match(program, m.end()) for m in JQ_BEGINS.finditer(program))
+            or any(not JQ_FIELDS_PICKED.match(program, m.end()) for m in JQ_FIELDS.finditer(program)))
 
 
 def passes_on(words: list[str], kind: str) -> bool:

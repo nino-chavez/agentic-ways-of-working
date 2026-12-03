@@ -424,6 +424,17 @@ DENY_SECRET = [
     f"{ITEM_JSON} | jq -r '.fields[] | select(.label==\"credential\") | .value'",
     f"{ITEM_JSON} | jq '.fields[] | {{label, value}}'",
     f"{ITEM_JSON} | jq '.fields[] | \"\\(.label) \\(.value[0:4])\"'",
+    # a program passes only when it plainly picks names out
+    *(f"{ITEM_JSON} | jq '{p}'" for p in (
+        ".fields | tostring", ".fields[] | tojson", "to_entries", ".[]", "..", "del(.urls)",
+        ".fields[] | [.[]]", ".fields[] | to_entries", ".fields[0]", ".title, .",
+        ".fields[] | del(.id)", ".fields | .[0]", ".fields | first", ".fields[0:2]", ".fields[] | @json",
+        '.fields[] | "\\(.)"', '.fields[] | select(.type=="CONCEALED")')),
+    f"{ITEM_JSON} | jq -r --arg l credential '.fields[] | select(.label==$l) | .value'",
+    f"{ITEM_JSON} | jq --arg l credential .",
+    f"{ITEM_JSON} | jq --indent 2 .",
+    f"{ITEM_JSON} | jq -f program.jq",
+    f"{ITEM_JSON} | cat | jq .",
     # a write prints the item back; the second is what leaked on 2026-11-30, when
     # its error path printed the end of the text
     "op item create --category password --title x --format json 'password=x'",
@@ -555,7 +566,10 @@ ALLOW_SECRET = [
     f"{ITEM_JSON} | jq -r '.fields[] | .label'",
     f"{ITEM_JSON} | jq -r '[.fields[].label] | join(\", \")'",
     f"{ITEM_JSON} | jq '[.fields[] | select(.value != null and .value != \"\") | .label]'",
-    f"{ITEM_JSON} | jq '{{version, updated_at}}'",
+    *(f"{ITEM_JSON} | jq -r '{p}'" for p in (
+        "{version, updated_at}", ".id", ".urls[].href", ".fields | length", ".fields | map(.label)",
+        '.fields[] | .label + " " + .type', '"updated \\(.updated_at) version \\(.version)"',
+        "{title, fields: [.fields[] | {label, section: (.section.label // null)}]}")),
     "opw-agent item create --template t.json --format json 2>&1 | jq -c '{id, title, created_at}'",
     f"{ITEM_JSON} | python3 -c \"import json,sys; print([f['label'] for f in json.load(sys.stdin)['fields']])\"",
     f"{ITEM_JSON} | jq '[.fields[] | {{label, type}}] | map(select(.label|test(\"key\")))'",
