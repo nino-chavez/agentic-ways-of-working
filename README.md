@@ -122,6 +122,7 @@ The craft skills are self-contained — drop them in and they work:
 | `campsite` (command + hook) | Toggle "leave it better than you found it": no shims, fix-as-discovered, touched files end clean |
 | `deepen` | Find architectural deepening opportunities (Ousterhout's depth/seam vocabulary, the deletion test) |
 | `symbol-surgery` | Symbol-first refactoring on the native LSP tool: locate by symbol, check blast radius, edit at boundaries, verify references (executes what `deepen` decides) |
+| `adopter-review` | What a skeptical engineer at another company would say before running your repository on their own machine: whose account the data leaves through, what gets destroyed, which safeguards fail silently, which claims the code does not keep |
 | `blast-radius` | What a change breaks outside its own diff: find the one fact its safety rests on, prove it by running real code, label the rest unproven (starts where `symbol-surgery`'s reference list ends) |
 | `diagnose` | Disciplined hard-bug loop: reproduce → minimise → hypothesise → instrument → fix → regression-test |
 | `grill-with-docs` | Stress-test a plan against your domain model and documented decisions |
@@ -202,6 +203,7 @@ The flag lives at `<project>/.claude/campsite-mode`, so each repo opts in indepe
 "ship it"                                         → ship      (reads the project's DEPLOY.md, executes)
 "stress-test this plan against our domain model"  → grill-with-docs
 "is this actually verified?"                       → evidence-audit  (claims re-derived at source, labels downgraded)
+"what would an outsider say about this?"           → adopter-review  (fresh reviewer, clean clone, every finding checked)
 "what could this break?"                           → blast-radius    (one safety fact, proven by a script or marked unproven)
 ```
 
