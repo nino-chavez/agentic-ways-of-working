@@ -4,7 +4,8 @@
 Reads your own agent transcripts on your own machine and sends nothing anywhere:
 
   Claude Code   ~/.claude/projects/**/*.jsonl
-  Codex         ~/.codex/sessions/**/*.jsonl and ~/.codex/archived_sessions/**/*.jsonl
+  Codex         ~/.codex/sessions/**/*.jsonl and ~/.codex/archived_sessions/**/*.jsonl,
+                and the .jsonl.zst files Codex turns them into
 
 It counts two kinds of repeat over a window (the last 61 days unless you pass one):
 
@@ -49,6 +50,8 @@ Counting rules, so the numbers can be checked:
     Codex user message with the context the app adds taken off, that does
     not start with "<" or "[" and is at most
     1,500 characters. Longer ones are pasted briefs and are counted apart.
+    The user messages of a `codex exec` run or a Codex subagent are left out:
+    a script or another agent wrote nearly all of them.
   - A forked or resumed session copies its history into a new file. Each typed
     message and each command counts once, by its record id; Codex messages
     with no id count once per session, text and timestamp.
@@ -58,12 +61,16 @@ Counting rules, so the numbers can be checked:
     script that wraps the commands; those are matched against the patterns
     but not broken into shapes. Shell plumbing (cd, grep, head, loops)
     and anything after a here-document marker are left out of the shapes.
+  - Codex compresses a transcript (.jsonl.zst) about a week after its last
+    write. Those are read too, with Python 3.14 or newer, or else the zstd
+    command. With neither, the report says how many it left out. When both
+    forms of one transcript exist, the plain file is read, as Codex does.
   - "sessions" counts transcript files. A subagent's transcript is its own file.
   - Dates are compared with the transcripts' UTC timestamps.
 
 If it reports 0 typed messages, check that the folders hold transcripts, that
 the window is right, and that your Claude Code version marks a typed message
-with an origin of kind "human" (--any-origin drops that test).
+with an origin of kind "human" (--any-origin drops that test, and the `codex exec` one).
 
 Usage:
   repeat-scan [--since YYYY-MM-DD] [--until YYYY-MM-DD] [--patterns FILE]
@@ -79,8 +86,11 @@ import json
 import os
 import random
 import re
+import shutil
 import statistics
+import subprocess
 import sys
+import tempfile
 
 CLAUDE_ROOT = os.path.expanduser("~/.claude/projects")
 CODEX_ROOTS = [os.path.expanduser("~/.codex/sessions"), os.path.expanduser("~/.codex/archived_sessions")]
@@ -129,6 +139,72 @@ def text_of(content):
             str(b.get("text", "")) for b in content if isinstance(b, dict) and b.get("type") in ("text", "input_text", "output_text")
         )
     return ""
+
+
+class Unreadable(Exception):
+    """A compressed transcript that could not be read, or not to its end."""
+
+
+def zstd_reader():
+    """What can read a .zst file here: Python's own module (3.14 and newer), the zstd command's path, or None."""
+    try:
+        from compression import zstd
+        return zstd
+    except ImportError:
+        # A scheduled job's PATH often leaves out the package manager's folders.
+        return shutil.which("zstd") or shutil.which("zstd", path="/opt/homebrew/bin:/usr/local/bin")
+
+
+def transcript_lines(path):
+    """The lines of a transcript, plain or compressed."""
+    if not os.path.exists(path):
+        # Codex compressed it, or unpacked it for a resumed session, after the folder was listed.
+        path = path[:-4] if path.endswith(".zst") else path + ".zst"
+    if not path.endswith(".zst"):
+        with open(path, errors="replace") as fh:
+            yield from fh
+        return
+    reader = zstd_reader()
+    if reader is None:
+        raise Unreadable("no zstd: use Python 3.14 or newer, or install the zstd command")
+    if not isinstance(reader, str):
+        try:
+            with reader.open(path, "rt", encoding="utf-8", errors="replace") as fh:
+                yield from fh
+        except (reader.ZstdError, EOFError) as err:
+            raise Unreadable(str(err))
+        return
+    with tempfile.TemporaryFile() as errors:
+        proc = subprocess.Popen([reader, "-q", "-dc", "--", path], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=errors, encoding="utf-8", errors="replace")
+        finished = False
+        try:
+            yield from proc.stdout
+            finished = True
+        finally:  # a caller that stops early must not leave the command running
+            proc.stdout.close()
+            if not finished:
+                proc.kill()
+            status = proc.wait()
+        if status:
+            errors.seek(0)
+            raise Unreadable(errors.read(200).decode(errors="replace").strip() or f"zstd stopped with status {status}")
+
+
+def codex_files(roots):
+    """Every Codex transcript under the roots, once. The plain file wins when both forms exist, as it does in Codex."""
+    found = {}
+    for root in roots:
+        for path in sorted(glob.glob(os.path.join(root, "**", "*.jsonl*"), recursive=True)):
+            plain = path[:-4] if path.endswith(".zst") else path
+            if not plain.endswith(".jsonl"):
+                continue
+            # A rollout's name holds its start time and session id, so the same name in two folders is one transcript.
+            name = os.path.basename(plain)
+            key = name if name.startswith("rollout-") else plain
+            if key not in found or (path == plain and found[key][1].endswith(".zst")):
+                found[key] = (root, path)
+    return list(found.values())
 
 
 def load_patterns(path):
@@ -214,6 +290,8 @@ class Tally:
         self.typed_total = self.typed_unmatched = self.long = self.cmd_total = 0
         self.harness = collections.Counter()
         self.codex_other_tools = collections.Counter()
+        self.codex_packed = 0  # compressed Codex transcripts in the window
+        self.codex_unread = collections.Counter()  # why one was not read -> how many
         self.seen = set()
 
     def add_typed(self, key, session, harness, msg, wait):
@@ -336,54 +414,71 @@ def codex_typed_text(content):
     return " ".join(p for p in parts if p and not p.startswith(("<", "[")))
 
 
-def scan_codex(roots, tally, since, until):
-    for root in roots:
-        for path in sorted(glob.glob(os.path.join(root, "**", "*.jsonl"), recursive=True)):
-            session, last_agent = os.path.relpath(path, root), None
-            wrapped, ran = [], []  # tool-call wrappers, and the commands newer versions log as run
-            with open(path, errors="replace") as fh:
-                for line in fh:
-                    try:
-                        rec = json.loads(line)
-                    except ValueError:
+def last_written_before(path, day):
+    """True when a file's last write is before a UTC day, so it can hold nothing from that day on. Codex keeps the time when it compresses."""
+    try:
+        return datetime.datetime.fromtimestamp(os.path.getmtime(path), datetime.timezone.utc).date().isoformat() < day
+    except OSError:
+        return False  # it changed form since the folder was listed; reading it settles the question
+
+
+def scan_codex(roots, tally, since, until, any_origin=False):
+    for root, path in codex_files(roots):
+        if last_written_before(path, since):
+            continue
+        packed = path.endswith(".zst")
+        tally.codex_packed += packed
+        session, last_agent = os.path.relpath(path[:-4] if packed else path, root), None
+        scripted = None  # set by the file's first session record; a forked file also carries its parent's
+        wrapped, ran = [], []  # tool-call wrappers, and the commands newer versions log as run
+        try:
+            for line in transcript_lines(path):
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                payload = rec.get("payload") if isinstance(rec, dict) and isinstance(rec.get("payload"), dict) else None
+                if payload is None:
+                    continue
+                ts = rec.get("timestamp") or ""
+                if rec.get("type") == "session_meta":
+                    session = str(payload.get("session_id") or payload.get("id") or session)
+                    if scripted is None:
+                        # "exec" is a scripted run; a subagent's source is {"subagent": ...}. The app and the terminal give other words.
+                        scripted = payload.get("source") == "exec" or isinstance(payload.get("source"), dict)
+                    continue
+                if rec.get("type") == "event_msg" and payload.get("type") == "item_completed":
+                    item = payload.get("item") if isinstance(payload.get("item"), dict) else {}
+                    command = item.get("command")
+                    if isinstance(command, list):
+                        # ["/bin/zsh", "-lc", "<the command>"] is the usual form.
+                        shell_c = len(command) >= 3 and str(command[1]) in ("-c", "-lc")
+                        command = str(command[2]) if shell_c else " ".join(str(c) for c in command)
+                    if item.get("type") == "CommandExecution" and isinstance(command, str) and command.strip() and in_window(ts, since, until):
+                        ran.append((item.get("id") or (session, ts, command), command))
+                    continue
+                if rec.get("type") != "response_item":
+                    continue
+                kind = payload.get("type")
+                if kind in ("function_call", "custom_tool_call", "local_shell_call"):
+                    command = codex_command(payload)
+                    if command is None and in_window(ts, since, until):
+                        tally.codex_other_tools[str(payload.get("name") or kind)] += 1
+                    if command and command.strip() and in_window(ts, since, until):
+                        wrapped.append((payload.get("call_id") or payload.get("id") or (session, ts, command), command))
+                elif kind == "message" and payload.get("role") == "assistant":
+                    last_agent = ts or last_agent
+                elif kind == "message" and payload.get("role") == "user":
+                    msg = codex_typed_text(payload.get("content"))
+                    if not msg or msg.startswith(("<", "[")) or not in_window(ts, since, until) or (scripted and not any_origin):
                         continue
-                    payload = rec.get("payload") if isinstance(rec, dict) and isinstance(rec.get("payload"), dict) else None
-                    if payload is None:
-                        continue
-                    ts = rec.get("timestamp") or ""
-                    if rec.get("type") == "session_meta":
-                        session = str(payload.get("session_id") or payload.get("id") or session)
-                        continue
-                    if rec.get("type") == "event_msg" and payload.get("type") == "item_completed":
-                        item = payload.get("item") if isinstance(payload.get("item"), dict) else {}
-                        command = item.get("command")
-                        if isinstance(command, list):
-                            # ["/bin/zsh", "-lc", "<the command>"] is the usual form.
-                            shell_c = len(command) >= 3 and str(command[1]) in ("-c", "-lc")
-                            command = str(command[2]) if shell_c else " ".join(str(c) for c in command)
-                        if item.get("type") == "CommandExecution" and isinstance(command, str) and command.strip() and in_window(ts, since, until):
-                            ran.append((item.get("id") or (session, ts, command), command))
-                        continue
-                    if rec.get("type") != "response_item":
-                        continue
-                    kind = payload.get("type")
-                    if kind in ("function_call", "custom_tool_call", "local_shell_call"):
-                        command = codex_command(payload)
-                        if command is None and in_window(ts, since, until):
-                            tally.codex_other_tools[str(payload.get("name") or kind)] += 1
-                        if command and command.strip() and in_window(ts, since, until):
-                            wrapped.append((payload.get("call_id") or payload.get("id") or (session, ts, command), command))
-                    elif kind == "message" and payload.get("role") == "assistant":
-                        last_agent = ts or last_agent
-                    elif kind == "message" and payload.get("role") == "user":
-                        msg = codex_typed_text(payload.get("content"))
-                        if not msg or msg.startswith(("<", "[")) or not in_window(ts, since, until):
-                            continue
-                        wait = minutes_between(last_agent, ts) if last_agent else None
-                        tally.add_typed(payload.get("id") or (session, ts, msg), session, "codex", msg, wait)
-            # A file that logs the commands themselves is counted from those; the wrappers would count them twice.
-            for key, command in ran or wrapped:
-                tally.add_command(key, session, command, bool(ran))
+                    wait = minutes_between(last_agent, ts) if last_agent else None
+                    tally.add_typed(payload.get("id") or (session, ts, msg), session, "codex", msg, wait)
+        except Unreadable as err:
+            tally.codex_unread[str(err)] += 1
+        # A file that logs the commands themselves is counted from those; the wrappers would count them twice.
+        for key, command in ran or wrapped:
+            tally.add_command(key, session, command, bool(ran))
 
 
 def rows_of(tally, days):
@@ -406,7 +501,13 @@ def report(tally, rows, since, until, days, minimum, samples, top_n=15):
     harness = ", ".join(f"{k} {v}" for k, v in sorted(tally.harness.items())) or "none"
     print(f"repeat-scan  {since} to {until} ({days} days)")
     print(f"typed messages {tally.typed_total} ({harness}); pasted briefs over {MAX_TYPED} characters left out: {tally.long}")
-    print(f"agent shell commands {tally.cmd_total}\n")
+    print(f"agent shell commands {tally.cmd_total}")
+    unread = sum(tally.codex_unread.values())
+    if unread:
+        print(f"NOT COUNTED IN FULL: {unread} of {tally.codex_packed} compressed Codex transcripts (.jsonl.zst) could not be read, so the Codex counts are low")
+        for why, n in tally.codex_unread.most_common(3):
+            print(f"  {n}: {why}")
+    print()
     for kind, title in (("typed", "TYPED BY A PERSON"), ("command", "RUN BY AN AGENT")):
         print(title)
         print(f"  {'family':<22}{'runs':>6}{'sessions':>10}{'runs/yr':>9}{'median wait':>13}{'h/yr per min saved':>20}")
@@ -470,7 +571,7 @@ def main(argv=None):
     ap.add_argument("--samples", type=int, default=0, help="print N redacted samples per family")
     ap.add_argument("--min", type=int, default=3, help="leave out anything seen fewer than N times (default 3)")
     ap.add_argument("--top", type=int, default=15, help="how many unmatched openers and command shapes to list (default 15)")
-    ap.add_argument("--any-origin", action="store_true", help="count Claude Code user messages that carry no human origin mark")
+    ap.add_argument("--any-origin", action="store_true", help="also count messages a person may not have typed: Claude Code ones with no human origin mark, and those of codex exec runs")
     ap.add_argument("--claude-root", default=CLAUDE_ROOT)
     ap.add_argument("--codex-root", action="append", help="repeatable; default ~/.codex/sessions and ~/.codex/archived_sessions")
     ap.add_argument("--no-codex", action="store_true")
@@ -486,7 +587,7 @@ def main(argv=None):
     tally = Tally(load_patterns(args.patterns))
     scan_claude(args.claude_root, tally, since.isoformat(), until.isoformat(), args.any_origin)
     if not args.no_codex:
-        scan_codex(args.codex_root or CODEX_ROOTS, tally, since.isoformat(), until.isoformat())
+        scan_codex(args.codex_root or CODEX_ROOTS, tally, since.isoformat(), until.isoformat(), args.any_origin)
     rows = rows_of(tally, days)
     report(tally, rows, since.isoformat(), until.isoformat(), days, args.min, args.samples, args.top)
     if args.csv:
