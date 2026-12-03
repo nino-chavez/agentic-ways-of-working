@@ -254,6 +254,25 @@ class ReadGuard(unittest.TestCase):
                     '{"tool_name": "Read", "tool_input": {"file_path": 42}}'):
             self.assertEqual(self.run_hook(None, raw=raw), (0, None), raw)
 
+    def test_payload_failure_is_logged_without_input(self):
+        marker = "test-marker-must-not-log"
+        code, out = self.run_hook(None, raw="[\"%s\"]" % marker)
+        self.assertEqual((code, out), (0, None))
+        log = Path(self.home, ".claude", "cache", "guard-failures.log")
+        lines = log.read_text(encoding="ascii").splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertIn("guard=read-guard stage=payload exception=TypeError line=", lines[0])
+        self.assertNotIn(marker, lines[0])
+
+    def test_failure_log_does_not_follow_a_symlink(self):
+        cache = Path(self.home, ".claude", "cache")
+        cache.mkdir(parents=True)
+        target = Path(self.home, "outside-log")
+        target.write_text("unchanged\n", encoding="utf-8")
+        (cache / "guard-failures.log").symlink_to(target)
+        self.assertEqual(self.run_hook(None, raw="[]"), (0, None))
+        self.assertEqual(target.read_text(encoding="utf-8"), "unchanged\n")
+
     def test_wrong_shaped_state_file_fails_open(self):
         f = self.text_file()
         self.sessions.mkdir(parents=True, exist_ok=True)
@@ -278,6 +297,29 @@ class ReadGuard(unittest.TestCase):
             self.assertAllowed(p, tool)
         # ...and the Read that follows them still sees the original record.
         self.assertDenied(read(f), "redundant re-read")
+
+
+
+class FailureLogCap(unittest.TestCase):
+    def test_a_full_log_is_trimmed_and_still_written(self):
+        """The log was once opened write-only, so trimming failed and logging stopped for good."""
+        import importlib.util
+        import tempfile
+        from unittest import mock
+        spec = importlib.util.spec_from_file_location("guard_under_test", Path(__file__).with_name("read-guard.py"))
+        guard = importlib.util.module_from_spec(spec)
+        with mock.patch.object(sys, "dont_write_bytecode", True):
+            spec.loader.exec_module(guard)
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp, "guard-failures.log")
+            log.write_text("old line\n" * (guard.FAILURE_LOG_MAX // 9))
+            with mock.patch.object(guard, "FAILURE_LOG", log):
+                guard.log_failure("check", ValueError("secret"))
+            text = log.read_text()
+            self.assertLess(len(text), guard.FAILURE_LOG_MAX * 0.6)
+            self.assertIn("exception=ValueError", text.splitlines()[-1])
+            self.assertTrue(text.startswith("old line\n"))
+            self.assertNotIn("secret", text)
 
 
 if __name__ == "__main__":

@@ -17,6 +17,7 @@ basis that counted worktree-isolated sessions.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -33,6 +34,8 @@ class _TwoSessionRepo(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
         self.root = Path(self.temporary.name) / "repo"
+        self.home = Path(self.temporary.name) / "home"
+        self.home.mkdir()
         self.git("init", "--initial-branch=main", str(self.root))
         self.git("config", "user.name", "Guard Test", cwd=self.root)
         self.git("config", "user.email", "guard@example.invalid", cwd=self.root)
@@ -58,7 +61,7 @@ class _TwoSessionRepo(unittest.TestCase):
         result = subprocess.run(
             [sys.executable, str(SCRIPT), "check"],
             input=json.dumps(payload), check=True, capture_output=True, text=True,
-            timeout=30,
+            timeout=30, env={**os.environ, "HOME": str(self.home)},
         )
         out = result.stdout.strip()
         if not out:
@@ -616,6 +619,7 @@ class FailOpenTests(_TwoSessionRepo):
         return subprocess.run(
             [sys.executable, str(SCRIPT), mode], cwd=outside,
             input=stdin, capture_output=True, text=True, timeout=30,
+            env={**os.environ, "HOME": str(self.home)},
         )
 
     def test_non_object_payloads_fail_open_in_every_mode(self) -> None:
@@ -625,6 +629,37 @@ class FailOpenTests(_TwoSessionRepo):
                     result = self.raw(mode, stdin)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(result.stdout.strip(), "")
+
+    def test_payload_failure_is_logged_without_input(self) -> None:
+        marker = "test-marker-must-not-log"
+        result = self.raw("check", "[\"%s\"]" % marker)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+        log = self.home / ".claude" / "cache" / "guard-failures.log"
+        lines = log.read_text(encoding="ascii").splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertIn("guard=worktree-guard stage=payload exception=TypeError line=", lines[0])
+        self.assertNotIn(marker, lines[0])
+
+    def test_register_reports_new_failures_once(self) -> None:
+        self.raw("check", "[]")
+        payload = json.dumps({"session_id": "A", "cwd": str(self.root)})
+        def register():
+            return subprocess.run(
+                [sys.executable, str(SCRIPT), "register"], input=payload,
+                capture_output=True, text=True, timeout=30,
+                env={**os.environ, "HOME": str(self.home)},
+            )
+        first = register()
+        self.assertIn("Guard checks failed open 1 time(s) in worktree-guard", first.stdout)
+        second = register()
+        self.assertEqual(second.stdout, "")
+
+    def test_denial_does_not_name_the_escape_hatch(self) -> None:
+        self.arrive("A", self.root)
+        _, reason = self.bash("B", self.root, "git commit -m x")
+        self.assertNotIn(".guard-off", reason)
+        self.assertIn("If this block is wrong, say so to the person and let them decide.", reason)
 
     def test_wrong_typed_cwd_fails_open_in_every_mode(self) -> None:
         # An int cwd already failed open (os.stat reads it as an fd); a list or
@@ -679,6 +714,29 @@ class FailOpenTests(_TwoSessionRepo):
         lock["role"] = "readonly"
         (self.locks / "B.json").write_text(json.dumps(lock), encoding="utf-8")
         self.assertEqual(self.bash("A", self.root, "git commit -m x")[0], "allow")
+
+
+
+class FailureLogCap(unittest.TestCase):
+    def test_a_full_log_is_trimmed_and_still_written(self):
+        """The log was once opened write-only, so trimming failed and logging stopped for good."""
+        import importlib.util
+        import tempfile
+        from unittest import mock
+        spec = importlib.util.spec_from_file_location("guard_under_test", Path(__file__).with_name("worktree-guard.py"))
+        guard = importlib.util.module_from_spec(spec)
+        with mock.patch.object(sys, "dont_write_bytecode", True):
+            spec.loader.exec_module(guard)
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp, "guard-failures.log")
+            log.write_text("old line\n" * (guard.FAILURE_LOG_MAX // 9))
+            with mock.patch.object(guard, "FAILURE_LOG", log):
+                guard.log_failure("check", ValueError("secret"))
+            text = log.read_text()
+            self.assertLess(len(text), guard.FAILURE_LOG_MAX * 0.6)
+            self.assertIn("exception=ValueError", text.splitlines()[-1])
+            self.assertTrue(text.startswith("old line\n"))
+            self.assertNotIn("secret", text)
 
 
 if __name__ == "__main__":

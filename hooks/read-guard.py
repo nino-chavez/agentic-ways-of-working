@@ -4,10 +4,10 @@
 Session-log audit (2026-07, 60 days) showed two Read patterns dominating input
 tokens: (1) full-resolution screenshots/images fed to high-res vision models at
 up to ~4.8k tokens each when a ~1000px copy carries the same information for
-~900, and (2) 50% of all Reads re-reading a file already read in-session with
-unchanged mtime (worst case: one file read 184x in a session). Every wasted
-token is then re-read on each subsequent turn via prompt cache (~41x observed
-multiplier), so trimming at the Read boundary compounds.
+~900, and (2) files read again in the same session (worst case: one file read
+184x). Every wasted token is then replayed on each later turn, at the cached
+price, so trimming at the Read boundary compounds. docs/token-audit.md has the
+measured rates, including a correction to the first published ones.
 
 One subcommand (check), wired to PreToolUse (matcher "Read"). Two branches:
 
@@ -35,16 +35,22 @@ Wire via settings.json (the repo's install.sh does this):
 from __future__ import annotations
 
 import hashlib
+import datetime
+import fcntl
 import json
 import os
 import subprocess
 import sys
 import time
+import stat
 from pathlib import Path
 
 CACHE_DIR = Path.home() / ".claude" / "cache" / "read-guard"
 STATE_DIR = CACHE_DIR / "sessions"
 OVERRIDE_FILE = CACHE_DIR / ".guard-off"
+FAILURE_LOG = Path.home() / ".claude" / "cache" / "guard-failures.log"
+FAILURE_LOG_MAX = 256 * 1024
+GUARD_NAME = "read-guard"
 
 MAX_EDGE = 1000              # px; downscale target (~1.0MP => ~1.3k tokens max)
 TRIGGER_EDGE = 1400          # only deny above this — below it the saving vs the
@@ -61,14 +67,57 @@ EXEMPT_EXTS = {".pdf"}       # Read uses a pages param; range varies per call
 
 # --- plumbing ------------------------------------------------------------------
 
+def log_failure(stage: str, exc: BaseException) -> None:
+    """Record a failed check without exposing hook input or changing its result."""
+    try:
+        tb = exc.__traceback__
+        while tb and tb.tb_next:
+            tb = tb.tb_next
+        line = tb.tb_lineno if tb else 0
+        record = "%s guard=%s stage=%s exception=%s line=%d\n" % (
+            datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            GUARD_NAME, stage, type(exc).__name__, line)
+        FAILURE_LOG.parent.mkdir(parents=True, exist_ok=True)
+        before = os.lstat(str(FAILURE_LOG)) if FAILURE_LOG.exists() else None
+        if before is not None and not stat.S_ISREG(before.st_mode):
+            return
+        flags = os.O_RDWR | os.O_APPEND | os.O_CREAT
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(str(FAILURE_LOG), flags, 0o600)
+        try:
+            after = os.fstat(fd)
+            if not stat.S_ISREG(after.st_mode) or (before is not None and before.st_ino != after.st_ino):
+                return
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            size = os.fstat(fd).st_size
+            if size + len(record) > FAILURE_LOG_MAX:
+                os.lseek(fd, max(0, size - FAILURE_LOG_MAX // 2), os.SEEK_SET)
+                kept = os.read(fd, FAILURE_LOG_MAX // 2)
+                cut = kept.find(b"\n")
+                kept = kept[cut + 1:] if cut >= 0 else kept
+                os.ftruncate(fd, 0)
+                os.lseek(fd, 0, os.SEEK_SET)
+                os.write(fd, kept)
+            os.write(fd, record.encode("ascii", "replace"))
+            os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
+    except Exception:
+        pass
+
 def read_payload() -> dict:
     try:
         payload = json.load(sys.stdin)
-    except Exception:
+    except Exception as exc:
+        log_failure("payload", exc)
         return {}
     # Valid JSON that isn't an object (null, [], "str", 123) parses fine and
     # then blows up on .get() — fail open on shape too, not just on syntax.
-    return payload if isinstance(payload, dict) else {}
+    if not isinstance(payload, dict):
+        log_failure("payload", TypeError("payload is not an object"))
+        return {}
+    return payload
 
 
 def allow() -> None:
@@ -96,7 +145,8 @@ def state_path(session_id: str) -> Path:
 def load_state(session_id: str) -> dict:
     try:
         state = json.loads(state_path(session_id).read_text(encoding="utf-8"))
-    except Exception:
+    except Exception as exc:
+        log_failure("state-load", exc)
         return {}
     return state if isinstance(state, dict) else {}
 
@@ -108,8 +158,8 @@ def save_state(session_id: str, state: dict) -> None:
         tmp = p.with_suffix(".tmp")
         tmp.write_text(json.dumps(state), encoding="utf-8")
         tmp.replace(p)
-    except Exception:
-        pass
+    except Exception as exc:
+        log_failure("state-save", exc)
 
 
 def prune_old_files(directory: Path, max_age: float) -> None:
@@ -119,10 +169,10 @@ def prune_old_files(directory: Path, max_age: float) -> None:
             try:
                 if f.is_file() and now - f.stat().st_mtime > max_age:
                     f.unlink()
-            except Exception:
-                pass
-    except Exception:
-        pass
+            except Exception as exc:
+                log_failure("state-prune", exc)
+    except Exception as exc:
+        log_failure("state-prune", exc)
 
 
 # --- image branch ----------------------------------------------------------------
@@ -133,7 +183,8 @@ def image_dims(path: str) -> tuple[int, int] | None:
             ["sips", "-g", "pixelWidth", "-g", "pixelHeight", path],
             capture_output=True, text=True, timeout=10,
         )
-    except Exception:
+    except Exception as exc:
+        log_failure("image-probe", exc)
         return None
     if r.returncode != 0:
         return None
@@ -166,7 +217,8 @@ def downscaled_copy(src: str, mtime: float) -> Path | None:
             [*args, src, "--out", str(dst)],
             capture_output=True, text=True, timeout=30,
         )
-    except Exception:
+    except Exception as exc:
+        log_failure("image-copy", exc)
         return None
     return dst if r.returncode == 0 and dst.exists() else None
 
@@ -229,8 +281,8 @@ def cmd_check(payload: dict) -> None:
     try:
         if Path(path).parent == CACHE_DIR:
             allow()
-    except Exception:
-        pass
+    except Exception as exc:
+        log_failure("cache-path", exc)
 
     try:
         st = os.stat(path)
@@ -294,7 +346,13 @@ def cmd_check(payload: dict) -> None:
 
 
 def main() -> None:
-    cmd_check(read_payload())
+    try:
+        cmd_check(read_payload())
+    except SystemExit:
+        raise
+    except Exception as exc:
+        log_failure("check", exc)
+    sys.exit(0)
 
 
 if __name__ == "__main__":

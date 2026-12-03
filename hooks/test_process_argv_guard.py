@@ -816,9 +816,37 @@ class ProcessArgvGuard(unittest.TestCase):
     def test_message_names_the_safe_forms_and_the_redactor(self):
         _, reason = self.bash("ps aux")
         for needle in ("pgrep -f <pattern>", "| wc -l", "ps -o pid=,comm= -p <pid>", REDACTOR,
-                       ".guard-off"):
+                       "If this block is wrong, say so to the person and let them decide."):
             with self.subTest(needle=needle):
                 self.assertIn(needle, reason)
+        self.assertNotIn(".guard-off", reason)
+
+    def test_guard_override_creation_is_denied_but_mentions_are_allowed(self):
+        targets = [
+            "touch ~/.claude/cache/read-guard/.guard-off",
+            "echo x > ~/.claude/cache/process-argv-guard/.guard-off",
+            "cp source .claude-sessions/.guard-off",
+            "echo x | tee .claude-sessions/.guard-off",
+        ]
+        for command in targets:
+            with self.subTest(command=command):
+                self.assertEqual(self.bash(command)[0], "deny")
+        for command in (
+            "grep -n .guard-off docs.txt", "cat .guard-off", "ls .guard-off", "rm .guard-off",
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(self.bash(command)[0], "allow")
+
+    def test_payload_failure_is_logged_without_input(self):
+        marker = "test-marker-must-not-log"
+        result = self.run_raw("[\"%s\"]" % marker)
+        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+        log = Path(self.home, ".claude", "cache", "guard-failures.log")
+        lines = log.read_text(encoding="ascii").splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertIn("guard=process-argv-guard stage=payload exception=TypeError line=", lines[0])
+        self.assertNotIn(marker, lines[0])
 
     def test_codex_exec_shape(self):
         for source in ('await tools.exec_command({cmd: "launchctl print gui/501/x"})',
@@ -853,6 +881,29 @@ class ProcessArgvGuard(unittest.TestCase):
                 self.assertEqual(result.returncode, 0)
                 self.assertEqual(result.stdout, "")
                 self.assertEqual(result.stderr, "")
+
+
+
+class FailureLogCap(unittest.TestCase):
+    def test_a_full_log_is_trimmed_and_still_written(self):
+        """The log was once opened write-only, so trimming failed and logging stopped for good."""
+        import importlib.util
+        import tempfile
+        from unittest import mock
+        spec = importlib.util.spec_from_file_location("guard_under_test", Path(__file__).with_name("process-argv-guard.py"))
+        guard = importlib.util.module_from_spec(spec)
+        with mock.patch.object(sys, "dont_write_bytecode", True):
+            spec.loader.exec_module(guard)
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp, "guard-failures.log")
+            log.write_text("old line\n" * (guard.FAILURE_LOG_MAX // 9))
+            with mock.patch.object(guard, "FAILURE_LOG", log):
+                guard.log_failure("check", ValueError("secret"))
+            text = log.read_text()
+            self.assertLess(len(text), guard.FAILURE_LOG_MAX * 0.6)
+            self.assertIn("exception=ValueError", text.splitlines()[-1])
+            self.assertTrue(text.startswith("old line\n"))
+            self.assertNotIn("secret", text)
 
 
 if __name__ == "__main__":
