@@ -498,6 +498,40 @@ class ProcessArgvGuard(unittest.TestCase):
         self.assertEqual(tool("Write", file_path=live, content="x"), "allow")
         self.assertEqual(tool("Edit", file_path=live, old_string="a", new_string="b"), "allow")
 
+    def test_each_command_is_read_where_it_stands(self):
+        """The folder and the variables are those of the moment a command runs, and
+        what a shell of its own changes ends with it (PR review of 0a28ecb)."""
+        deny = [
+            'cd ~/.codex; echo "$(cat config.toml)"; cd /tmp',
+            'F=~/.codex/config.toml; echo "$(cat "$F")"; F=/tmp/x',
+            'cd ~/.codex; bash -c "cd /tmp"; cat config.toml',
+            'cd ~/.codex; bash <<< "cd /tmp"; cat config.toml',
+            'cd ~/.codex; (cd /tmp; ls); cat config.toml',
+            'cd ~/.codex; cd /tmp | true; cat config.toml',
+            'cd ~/.codex; x=$(cd /tmp; pwd); cat config.toml',
+            'cd ~/.codex && bash <<EOF\ncat config.toml\nEOF',
+            'cd ~/.codex && cat <<EOF\n$(cat config.toml)\nEOF',
+            'cd ~/.codex; git commit -m "$(cat <<EOF\n$(cat config.toml)\nEOF\n)"; cd /tmp',
+            'if true; then cd ~/.codex; fi; cat config.toml',
+            'for d in a; do F=~/.codex/config.toml; cat "$F"; done',
+            # a redirection target is not kept as a word
+            'echo x > "$(cat ~/.codex/config.toml)"',
+        ]
+        allow = [
+            '(cd ~/.codex && ls); cat config.toml',
+            'x=$(cd ~/.codex && ls); cat config.toml',
+            'bash -c "cd ~/.codex && ls"; cat config.toml',
+            'echo "$(cat config.toml)"; cd ~/.codex',
+            'cd ~/.codex; eval "cd /work/repo"; cat config.toml',
+            'cat > n.md <<EOF\n$(cat config.toml)\nEOF\ncd ~/.codex',
+            'case x in a) cat config.toml;; esac',
+        ]
+        for want, commands in (("deny", deny), ("allow", allow)):
+            for command in commands:
+                with self.subTest(command=command):
+                    payload = {"tool_name": "Bash", "tool_input": {"command": command}, "cwd": "/work/repo"}
+                    self.assertEqual(self.decide(payload)[0], want)
+
     def test_relative_path_uses_the_session_cwd(self):
         codex = os.path.join(self.home, ".codex")
         payload = {"tool_name": "Bash", "tool_input": {"command": "cat config.toml"}}
