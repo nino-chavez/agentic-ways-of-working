@@ -67,7 +67,7 @@ When work splits across parallel sessions or subagents — any time more than on
 
 **Does NOT apply to:** single linear work in the main session, read-only exploration agents, quick one-shot agents that complete before any other work could start.
 
-**Enforcement (mechanical, not advisory):** [`hooks/worktree-guard.py`](../hooks/worktree-guard.py) makes this a hard gate, not a hope. Each session writes a heartbeat lock under `<repo>/.git/.claude-sessions/`. When another session's lock is live and you attempt a contended git op (`commit`, branch create/switch) from the **shared main checkout**, the PreToolUse hook DENIES it and hands back the exact `git worktree add` remedy. Commits from inside a linked worktree are always allowed (already isolated); a solo session is never blocked. It resolves the *effective* repo of the command (tracking `cd` and `git -C`), so committing to a quiet repo from a session that lives in a busy one is not blocked. Fail-open on any uncertainty. Per-repo escape hatch: `touch <repo>/.git/.claude-sessions/.guard-off`. Wired by `install.sh` (SessionStart / PreToolUse / SessionEnd).
+**Enforcement (mechanical, not advisory):** [`hooks/worktree-guard.py`](../hooks/worktree-guard.py) makes this a hard gate, not a hope. Each session writes a heartbeat lock under `<repo>/.git/.claude-sessions/`. When another session's lock is live and you attempt a contended git op (`commit`, branch create/switch) from the **shared main checkout**, the PreToolUse hook DENIES it and hands back the exact `git worktree add` remedy. Commits from inside a linked worktree are always allowed (already isolated); a solo session is never blocked. It resolves the *effective* repo of the command (tracking `cd` and `git -C`), so committing to a quiet repo from a session that lives in a busy one is not blocked. Fail-open on any uncertainty. Per-repo escape hatch: `touch <repo>/.git/.claude-sessions/.guard-off`. Registered by `install.sh --hooks worktree-guard` (SessionStart / PreToolUse / SessionEnd).
 
 ## Token economics — a payload's cost is its size times the turns that follow it
 
@@ -120,7 +120,7 @@ re-read, not a wall. Fail-open on any uncertainty; image branch requires macOS
 ~/.claude/cache/read-guard/.guard-off`. The session-hygiene half is visibility,
 not blocking: [`statusline.py`](../statusline.py) shows context usage
 color-coded at 50/80% so a fattening session is seen, not discovered. Both
-wired by `install.sh`. Whether to delegate and how to batch remain judgment
+registered by `install.sh --hooks`. Whether to delegate and how to batch remain judgment
 calls a hook cannot see. Once a subagent spawn exists, a platform-specific
 hook may apply the routing rule above by filling missing model and effort
 fields; it must preserve explicit choices. The hook must fail open if telemetry

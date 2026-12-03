@@ -23,13 +23,18 @@ All three fail open: an uncertain hook allows the action rather than blocking yo
 ```bash
 git clone https://github.com/nino-chavez/agentic-ways-of-working.git
 cd agentic-ways-of-working
-./install.sh            # symlinks into ~/.claude, wires hooks, backs up settings.json
-# ./install.sh --copy   # copy instead of symlink, if you'd rather not track this repo
+./install.sh --dry-run      # print the plan and change nothing
+./install.sh                # copy the skills, commands and helpers; no hooks yet
+./install.sh --list-hooks   # what each hook does
+./install.sh --hooks read-guard,worktree-guard
 ```
 
-Idempotent and reversible: it backs up `settings.json` before touching it, only adds hook registrations that aren't already present, and symlinks by default so `git pull` updates everything in place. It won't overwrite your existing rules file — that one line is left for you to run deliberately, and it prints the command.
+- **Hooks are opt-in.** They run on every tool call, so none is on until you name it. `--hooks all` turns on every one.
+- **The two cleanup hooks only report.** `worktree-reaper` and `session-reaper` write what they would delete or stop to their logs. Add `--reap` to let them act.
+- **Your files are kept.** A skill, command or hook of yours with the same name moves to `~/.claude/.agentic-ways-of-working/backups/`, and `./uninstall.sh` puts it back. Your rules file is never touched; the installer prints the line to add.
+- **`git pull` changes nothing** until you run `./install.sh` again. Use `--link` if you want this checkout to be the live copy.
 
-Then restart your session so the hooks load.
+Restart your session after changing hooks so they load.
 
 The installer currently targets Claude Code. For Codex, point `AGENTS.md` at [`adapters/AGENTS.md`](adapters/AGENTS.md) and link the skills you want into `~/.codex/skills/`; the [session-retention guide](docs/session-retention.md#install-the-closeout-skill) includes the exact command for `session-closeout`.
 
@@ -110,7 +115,7 @@ tools/token-audit.py          Measure where your sessions actually spend tokens
 statusline.py                 Context-usage statusline — the /clear signal
 docs/                         Analysis & essays — a working day, automation break-even, token audit,
                               session retention, substrate convergence
-install.sh                    Symlinks it all into ~/.claude, links bin/ into ~/.local/bin, wires the hooks
+install.sh, uninstall.sh      Copy it into ~/.claude and ~/.local/bin, turn on the hooks you name, and undo all of it
 ```
 
 ### Skills
