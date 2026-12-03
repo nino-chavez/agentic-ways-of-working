@@ -155,11 +155,9 @@ MARKS = {TO_DEV_NULL, TO_FILE, TO_SESSION}
 SHOWN = re.compile(r"/dev/(std(out|err)|tty|fd/)")
 ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 PROC_PATH = re.compile(r"^<?/proc/[^/\s]+/(cmdline|environ)$")
-GUARD_OFF_TARGET = r"(?:process-argv-guard|read-guard|\.claude-sessions)/\.guard-off(?:\s|$)"
-GUARD_OFF_CREATE = re.compile(
-    r"(?:\b(?:touch|tee|cp|install)\b[^\n;|&]*" + GUARD_OFF_TARGET
-    + r"|(?:^|[\s;|&])\d*(?:>>?)\s*[^\s;|&]*" + GUARD_OFF_TARGET + r")"
-)
+GUARD_OFF_PATH = re.compile(r"(?:^|/)(?:process-argv-guard|read-guard|\.claude-sessions)/\.guard-off$")
+WRITES_ANY_PATH = {"touch", "tee"}
+WRITES_LAST_PATH = {"cp", "mv", "ln", "install"}
 
 # Wrappers whose remaining words are the real command, with the options that
 # take a separate value (so the value is not read as the command word).
@@ -1096,7 +1094,37 @@ def analyze(command: str, depth: int, scope: Scope) -> Hit | None:
 
 def creates_guard_override(command: str) -> bool:
     """Recognize a few direct writes without treating a mention as a write."""
-    return bool(GUARD_OFF_CREATE.search(command))
+    lex = shlex.shlex(command, posix=True, punctuation_chars=OPS)
+    lex.whitespace = " \t\r"
+    lex.whitespace_split = True
+    lex.commenters = ""
+    try:
+        tokens = list(lex)
+    except ValueError:
+        return False  # not valid shell, so it creates nothing
+
+    def writes(words: list[str]) -> bool:
+        words = unwrap(words)
+        paths = [bool(GUARD_OFF_PATH.search(w)) for w in words[1:]]
+        name = base(words[0]) if words else ""
+        return (name in WRITES_ANY_PATH and any(paths)) or (name in WRITES_LAST_PATH and bool(paths) and paths[-1])
+
+    words: list[str] = []
+    into = False  # the next word is where a redirection writes
+    for token in tokens:
+        if token and all(c in OPS for c in token):
+            into = ">" in token
+            if not set(token) & set("<>"):
+                if writes(words):
+                    return True
+                words = []
+        elif into:
+            if GUARD_OFF_PATH.search(token):
+                return True
+            into = False
+        else:
+            words.append(token)
+    return writes(words)
 
 
 def exec_commands(code: str) -> list[str]:

@@ -628,7 +628,10 @@ class FailOpenTests(_TwoSessionRepo):
                 with self.subTest(stdin=stdin, mode=mode):
                     result = self.raw(mode, stdin)
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertEqual(result.stdout.strip(), "")
+                    if mode == "register" and result.stdout:  # the one-time failure notice
+                        self.assertIn("Guard checks failed open", result.stdout)
+                    else:
+                        self.assertEqual(result.stdout.strip(), "")
 
     def test_payload_failure_is_logged_without_input(self) -> None:
         marker = "test-marker-must-not-log"
@@ -654,6 +657,13 @@ class FailOpenTests(_TwoSessionRepo):
         self.assertIn("Guard checks failed open 1 time(s) in worktree-guard", first.stdout)
         second = register()
         self.assertEqual(second.stdout, "")
+
+    def test_register_outside_a_repo_still_reports_failures(self) -> None:
+        self.raw("check", "[]")
+        r = subprocess.run([sys.executable, str(SCRIPT), "register"], text=True, capture_output=True, timeout=30,
+                           input=json.dumps({"session_id": "A", "cwd": str(self.home)}),
+                           env={**os.environ, "HOME": str(self.home)})
+        self.assertIn("Guard checks failed open 1 time(s)", r.stdout)
 
     def test_denial_does_not_name_the_escape_hatch(self) -> None:
         self.arrive("A", self.root)

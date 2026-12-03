@@ -145,6 +145,8 @@ def state_path(session_id: str) -> Path:
 def load_state(session_id: str) -> dict:
     try:
         state = json.loads(state_path(session_id).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}  # the session's first read
     except Exception as exc:
         log_failure("state-load", exc)
         return {}
@@ -169,6 +171,8 @@ def prune_old_files(directory: Path, max_age: float) -> None:
             try:
                 if f.is_file() and now - f.stat().st_mtime > max_age:
                     f.unlink()
+            except FileNotFoundError:
+                pass  # another session pruned it first
             except Exception as exc:
                 log_failure("state-prune", exc)
     except Exception as exc:

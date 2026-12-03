@@ -1090,6 +1090,10 @@ def cmd_register(payload: dict) -> None:
     session_id = payload.get("session_id") or "unknown"
     ctx = repo_context(cwd)
     if ctx is None:
+        # Outside a repo, or git itself is failing: the notice matters most here.
+        notice = failure_notice()
+        if notice:
+            warn_session_start(notice)
         allow()
     ld = lock_dir(ctx["common_dir"])
     write_lock(ld, session_id, cwd, ctx)

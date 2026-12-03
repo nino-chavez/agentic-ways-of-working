@@ -254,6 +254,12 @@ class ReadGuard(unittest.TestCase):
                     '{"tool_name": "Read", "tool_input": {"file_path": 42}}'):
             self.assertEqual(self.run_hook(None, raw=raw), (0, None), raw)
 
+    def test_an_ordinary_first_read_logs_no_failure(self):
+        target = Path(self.home, "plain.txt")
+        target.write_text("x\n")
+        self.run_hook(None, raw=json.dumps({"tool_name": "Read", "session_id": "first", "tool_input": {"file_path": str(target)}}))
+        self.assertFalse(Path(self.home, ".claude", "cache", "guard-failures.log").exists())
+
     def test_payload_failure_is_logged_without_input(self):
         marker = "test-marker-must-not-log"
         code, out = self.run_hook(None, raw="[\"%s\"]" % marker)

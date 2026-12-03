@@ -827,12 +827,18 @@ class ProcessArgvGuard(unittest.TestCase):
             "echo x > ~/.claude/cache/process-argv-guard/.guard-off",
             "cp source .claude-sessions/.guard-off",
             "echo x | tee .claude-sessions/.guard-off",
+            'touch "$HOME/.claude/cache/read-guard/.guard-off"',
+            "touch ~/.claude/cache/read-guard/.guard-off; ls",
+            "cd /tmp && sudo touch '/x/read-guard/.guard-off' && ls",
+            'echo x >"$HOME/.claude/cache/read-guard/.guard-off"',
         ]
         for command in targets:
             with self.subTest(command=command):
                 self.assertEqual(self.bash(command)[0], "deny")
         for command in (
             "grep -n .guard-off docs.txt", "cat .guard-off", "ls .guard-off", "rm .guard-off",
+            'git commit -m "do not touch ~/.claude/cache/read-guard/.guard-off here"',
+            "cp read-guard/.guard-off elsewhere", "touch a\ncat read-guard/.guard-off",
         ):
             with self.subTest(command=command):
                 self.assertEqual(self.bash(command)[0], "allow")
