@@ -34,8 +34,8 @@ you delete or never have built? If the answer is bad news, it is your first find
 ## Work in two passes
 
 List first: write down everything you think is wrong, large or small, without filtering. Then go back
-and try to disprove each one. Drop what you disproved, keep what survives, and mark what you could
-not settle as a question.
+and try to disprove each one. Drop what you disproved, keep what survives, and put what you could
+not settle under `## Unsettled`.
 
 ## Rules for a finding
 
@@ -64,9 +64,11 @@ not settle as a question.
    `Conditions:`, `Checked against:` (what you read that could have killed it), `Smallest fix:`.
    High means data leaves to the wrong owner, work is destroyed, money or credentials are exposed,
    or a safeguard people rely on does nothing.
-5. `## The coupling to break` : the single assumption behind most of the findings.
-6. `## The condition` : the one change after which you would run it.
-7. `## One question` : the question the author least wants to be asked.
-8. `## Read` : files you read in full, files you sampled, and what you did not open.
+5. `## Unsettled` : claims you could neither confirm nor disprove, each with `Where:` and what would
+   settle it. Write `none` if there are none.
+6. `## The coupling to break` : the single assumption behind most of the findings.
+7. `## The condition` : the one change after which you would run it.
+8. `## One question` : the question the author least wants to be asked.
+9. `## Read` : files you read in full, files you sampled, and what you did not open.
 
 Write plainly and bluntly. Aim at the work, never the person.

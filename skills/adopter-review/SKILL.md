@@ -46,6 +46,8 @@ earned its length. Repeat when the prompt or the model changes.
 
 This prompt was tested that way on 2026-12-03, with one model reading files and another scoring.
 Each cell shows run 1 and run 2. The first version ran only once on the seven projects.
+None of the eight is this repository. The person who wrote the prompt had not seen their known faults.
+One thing changed after the test: unsettled claims now have their own section in the output.
 
 | | Plain ask | This prompt | Its first version |
 |---|---|---|---|
