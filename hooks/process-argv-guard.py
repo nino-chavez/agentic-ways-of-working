@@ -409,54 +409,95 @@ class Scope:
         return self.codex in self.paths(word)
 
 
+def covers_config(globs: list[str], types: list[str]) -> bool:
+    """Whether a folder search with these name filters still opens config.toml.
+    A leading `!` leaves names out."""
+    def matches(glob: str) -> bool:
+        group = re.search(r"\{([^{}]*)\}", glob)
+        if group:
+            return any(matches(glob[:group.start()] + part + glob[group.end():])
+                       for part in group.group(1).split(","))
+        return fnmatch.fnmatch("config.toml", re.sub(r"^/|^(\*\*/)+", "", glob))
+
+    wanted = [g for g in globs if not g.startswith("!")]
+    if wanted:
+        return any(matches(g) for g in wanted)
+    if any(matches(g[1:]) for g in globs) or "!toml" in types:
+        return False
+    chosen = [t for t in types if not t.startswith("!")]
+    return not chosen or bool({"toml", "all"} & set(chosen))
+
+
+# Long options that take a separate value, and what the value is.
+GREP_LONG_VALUES = {
+    "--regexp": "pattern", "--file": "pattern",
+    "--include": "glob", "--glob": "glob", "--iglob": "glob", "--exclude": "!glob",
+    "--type": "type", "--type-not": "!type",
+    **dict.fromkeys(("--exclude-dir", "--max-count", "--max-depth", "--max-columns", "--context",
+                     "--after-context", "--before-context", "--replace", "--sort", "--threads"), ""),
+}
+
+
 def grep_args(name: str, args: list[str]) -> tuple[bool, bool, list[str]]:
-    """(prints no matching text, searches folders, the file operands)"""
+    """(prints no matching text, a folder search that opens config.toml, file operands)"""
     takes_value = GREP_VALUE_OPTS.get(name, GREP_VALUE_OPTS_DEFAULT)
-    silent = has_pattern = narrowed = False
+    # ripgrep's -L is --follow: it still prints matching lines.
+    silent_opts = "cql" if name == "rg" else "cqlL"
+    silent = has_pattern = False
     recursive = name in ("rg", "ag", "ack")
+    globs: list[str] = []
+    types: list[str] = []
     operands: list[str] = []
+
+    def value(kind: str, text: str) -> None:
+        nonlocal has_pattern
+        has_pattern |= kind == "pattern"
+        if kind.endswith("glob"):
+            globs.append(kind[:-4] + text)
+        elif kind.endswith("type"):
+            types.append(kind[:-4] + text)
+
     i = 0
     while i < len(args):
         a = args[i]
+        following = args[i + 1] if i + 1 < len(args) else ""
         i += 1
         if a == "--":
             operands += args[i:]
             break
         if a.startswith("--"):
-            opt, eq, _ = a.partition("=")
+            opt, eq, text = a.partition("=")
             silent |= opt in ("--count", "--quiet", "--silent", "--files-with-matches",
-                              "--files-without-match")
+                              "--files-without-match", "--files")
             recursive |= opt in ("--recursive", "--dereference-recursive")
-            narrowed |= opt in ("--include", "--glob", "--iglob", "--type")
-            has_pattern |= opt in ("--regexp", "--file")
-            if not eq and opt in ("--regexp", "--file", "--include", "--exclude", "--exclude-dir",
-                                  "--glob", "--iglob", "--type", "--max-count", "--context",
-                                  "--after-context", "--before-context"):
-                i += 1
+            if opt in GREP_LONG_VALUES:
+                value(GREP_LONG_VALUES[opt], text if eq else following)
+                i += 0 if eq else 1
         elif a.startswith("-") and len(a) > 1:
             for j, ch in enumerate(a[1:], 1):
-                silent |= ch in "cqlL"
-                recursive |= ch in "rR" and ch not in takes_value
                 if ch in takes_value:
-                    has_pattern |= ch in "ef"
-                    narrowed |= ch in "gt"
-                    if j == len(a) - 1:
-                        i += 1
+                    kind = {"e": "pattern", "f": "pattern", "g": "glob", "t": "type", "T": "!type"}.get(ch, "")
+                    value(kind, a[j + 1:] or following)
+                    i += 0 if a[j + 1:] else 1
                     break
+                silent |= ch in silent_opts
+                recursive |= ch in "rR"
         else:
             operands.append(a)
     if not has_pattern:
         operands = operands[1:]  # the pattern; it may well be the config's path
-    return silent, recursive and not narrowed, operands
+    return silent, recursive and covers_config(globs, types), operands
 
 
-def config_leak(name: str, args: list[str], scope: Scope) -> Hit | None:
+def config_leak(name: str, args: list[str], scope: Scope, piped: bool = False) -> Hit | None:
     files = [a[1:] for a in args if a.startswith("<") and not a.startswith("<<")]
     operands = [a for a in args if not a.startswith("<")]
     if name in GREPS:
         silent, recursive, operands = grep_args(name, operands)
         if silent:
             return None
+        if recursive and not operands and not files and not piped:
+            operands = ["."]  # no path: the current directory
         if recursive and any(scope.is_codex_folder(a) for a in operands):
             return CONFIG, f"{name} over ~/.codex prints lines of config.toml"
     elif name == "git" and "--no-index" in args:
@@ -585,7 +626,7 @@ def sanitizes(words: list[str], source: str) -> bool:
     return False
 
 
-def stage_leak(words: list[str], depth: int, scope: Scope) -> Hit | None:
+def stage_leak(words: list[str], depth: int, scope: Scope, piped: bool) -> Hit | None:
     if any(PROC_PATH.match(w) for w in words):
         return ARGV, "reading /proc/<pid>/cmdline or environ"
     words = [w for w in unwrap(words) if w != TO_DEV_NULL]
@@ -620,7 +661,7 @@ def stage_leak(words: list[str], depth: int, scope: Scope) -> Hit | None:
         return None
     if name == "eval":
         return analyze(" ".join(args), depth + 1, scope)
-    return config_leak(name, args, scope)
+    return config_leak(name, args, scope, piped)
 
 
 def heredoc_to_shell(command: str, m: re.Match) -> bool:
@@ -681,7 +722,7 @@ def analyze(command: str, depth: int, scope: Scope) -> Hit | None:
 
     for stages in parsed:
         for k, words in enumerate(stages):
-            hit = stage_leak(words, depth, scope)
+            hit = stage_leak(words, depth, scope, piped=k > 0)
             if hit and TO_DEV_NULL not in words and not any(
                     sanitizes(later, hit[0]) for later in stages[k + 1:]):
                 return hit
@@ -798,9 +839,16 @@ def check(payload: dict) -> None:
     scope = Scope(payload.get("cwd"))
     if tool in ("Read", "Grep"):
         path = tool_input.get("file_path" if tool == "Read" else "path")
-        if not isinstance(path, str) or (tool == "Grep" and tool_input.get("output_mode") != "content"):
-            return
-        if scope.is_live_config(path) or (tool == "Grep" and scope.is_codex_folder(path)):
+        folder = False
+        if tool == "Grep":
+            if tool_input.get("output_mode") != "content":
+                return  # names or counts
+            path = path or "."
+            filters = [[v] if isinstance(v, str) and v else []
+                       for v in (tool_input.get("glob"), tool_input.get("type"))]
+            folder = covers_config(*filters)
+        if isinstance(path, str) and (scope.is_live_config(path)
+                                      or (folder and scope.is_codex_folder(path))):
             deny((CONFIG, f"{tool} on the live Codex config"))
         return
     if tool == "Bash":

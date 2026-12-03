@@ -266,7 +266,19 @@ DENY_CONFIG = [
     # a pattern holding c, l or q is not -c, -l or -q
     f"grep -ecloud {CONFIG}",
     "grep -rn recall ~/.codex",
-    f"rg recall ~/.codex/",
+    "rg recall ~/.codex/",
+    # a filter that still lets config.toml through (commit review of 73ebf3d)
+    "rg -g '!sessions' recall ~/.codex",
+    "rg -t toml -A4 recall ~/.codex",
+    "rg --glob '**/*.{toml,json}' recall ~/.codex",
+    "grep -rn -A4 --include='*.toml' recall ~/.codex",
+    "grep -rn --exclude='*.jsonl' recall ~/.codex",
+    "grep -rn --exclude-dir sessions recall ~/.codex",
+    # no path means the current directory
+    "cd ~/.codex && rg recall",
+    "cd ~/.codex && grep -rn recall",
+    # -L is --follow in ripgrep, not a list of names
+    f"rg -L recall {CONFIG}",
     # its copies hold the same tokens
     f"cat {CONFIG}.bak.20260822-073812",
     "cat ~/.codex/config.toml.pre-resource-fix-20260822",
@@ -341,6 +353,15 @@ ALLOW_CONFIG = [
     "cat ~/.codex/*.md",
     "grep -rn recall ~/.codex/sessions",
     "grep -rn recall ~/.codex --include='*.md'",
+    "grep -rn recall ~/.codex --exclude=config.toml",
+    "rg -g '*.md' recall ~/.codex",
+    "rg -g '!config.toml*' recall ~/.codex",
+    "rg -t md recall ~/.codex",
+    "rg --type-not toml recall ~/.codex",
+    "rg --files ~/.codex",
+    f"grep -L recall {CONFIG}",
+    "cd ~/.codex && ls | grep recall",
+    "cd /work/repo && rg recall",
     "cd ~/.codex && cd /work/repo && cat config.toml",
     # the path as a search pattern or as prose
     f"rg -n '{CONFIG}' docs",
@@ -415,6 +436,7 @@ class ProcessArgvGuard(unittest.TestCase):
         self.assertEqual(self.bash(f'x="$(ps aux | {REDACTOR})"')[0], "allow")
         # A pattern holding c or q is not -c or -q.
         self.assertEqual(self.bash("ps aux | grep -erequest")[0], "deny")
+        self.assertEqual(self.bash("ps aux | rg -L node")[0], "deny")
 
     def test_accepted_filters_against_fixture_text(self):
         """Why each source has its own filter: run the real sed over the two
@@ -453,6 +475,14 @@ class ProcessArgvGuard(unittest.TestCase):
         self.assertEqual(tool("Grep", pattern="x", path=live, output_mode="content"), "deny")
         self.assertEqual(tool("Grep", pattern="x", path=os.path.dirname(live),
                               output_mode="content"), "deny")
+        folder = os.path.dirname(live)
+        self.assertEqual(tool("Grep", pattern="x", path=folder, output_mode="content", glob="*.toml"), "deny")
+        self.assertEqual(tool("Grep", pattern="x", path=folder, output_mode="content", glob="*.md"), "allow")
+        self.assertEqual(tool("Grep", pattern="x", path=folder, output_mode="content", type="toml"), "deny")
+        self.assertEqual(tool("Grep", pattern="x", path=folder, output_mode="content", type="md"), "allow")
+        no_path = {"tool_name": "Grep", "tool_input": {"pattern": "x", "output_mode": "content"}}
+        self.assertEqual(self.decide(dict(no_path, cwd=folder))[0], "deny")
+        self.assertEqual(self.decide(dict(no_path, cwd="/work/repo"))[0], "allow")
         self.assertEqual(tool("Grep", pattern="x", path=live, output_mode="count"), "allow")
         self.assertEqual(tool("Grep", pattern="x", path=live), "allow")
         # Writes are not reads.
