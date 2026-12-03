@@ -102,13 +102,15 @@ try:
         if not (p.startswith('/') or re.fullmatch(r'[\w.*?-]+/[\w.*?-]+/[\w.*?-]+', p)) or p.lower().endswith('.git') or re.search(r'\s#', p):
             print(f'claude-review: not a path or host/owner/repo pattern: {p!r}', file=sys.stderr)
             raise ValueError()
-    remotes = []
+    remotes, ssh_hosts = [], set()
     for name in git('remote').splitlines():
         for kind in ([], ['--push']):
             urls = git('remote', 'get-url', '--all', *kind, name).splitlines()
             if not urls:
                 raise ValueError()
             remotes.extend(normalize(url) for url in urls)
+            ssh_hosts.update(normalize(url).split('/')[0] for url in urls
+                             if '://' not in url or url.lower().startswith('ssh:'))
     def matches(pattern, value):
         return value is not None and fnmatch.fnmatchcase(value, pattern)
     path_allow = any(not deny and p.startswith('/') and matches(p, main) for deny, p in patterns)
@@ -122,8 +124,12 @@ try:
     path_deny = any(deny and p.startswith('/') and matches(q.lower(), place.lower())
                     for deny, p in patterns for q in spellings(p) for place in places)
     remote_deny = any(deny and not p.startswith('/') and matches(p.lower(), r) for deny, p in patterns for r in remotes)
-    # `git@work-alias:owner/repo` hides the real host, so no remote deny can be checked against it.
-    if any('.' not in r.split('/')[0] for r in remotes) and any(deny and not p.startswith('/') for deny, p in patterns):
+    # An ssh host can be an alias from ~/.ssh/config (`git@github.com-work:owner/repo`), and
+    # nothing in its spelling says so. A deny for a named host can only be checked against a
+    # host the list itself spells out, so any other ssh host counts as denied.
+    hosts = [(deny, p.lower().split('/')[0]) for deny, p in patterns if not p.startswith('/')]
+    named = {h for _, h in hosts if not re.search(r'[*?]', h)}
+    if any(deny and h != '*' for deny, h in hosts) and any(ssh_hosts - named):
         remote_deny = True
     all_allowed = bool(remotes) and all(any(not deny and not p.startswith('/') and matches(p.lower(), r) for deny, p in patterns) for r in remotes)
     if path_deny or remote_deny or not (path_allow or all_allowed):
