@@ -66,7 +66,9 @@ Safety gates, all fail-open EXCEPT the idleness check, which fails closed:
     A glob would silently skip every Codex worktree.
 
 Modes (argv[1]):
-  reap    — hook mode: throttled, silent, exits 0 always.
+  reap    — hook mode: throttled, silent, exits 0 always. `reap --report-only`,
+             or WORKTREE_REAPER_MODE=report, uses the same gates and writes
+             what it would remove to the log without deleting or stamping.
   reap-now — hand-run reap: the same gates and the same deletions as `reap`,
              but no throttle and no wall-clock budget, like `report`. For the
              reclaim a hook run cannot fit: 22 idle DerivedData trees totalling
@@ -986,7 +988,7 @@ def plan(
     return artifacts, removable, truncated, held
 
 
-def cmd_reap(payload: dict, now: bool = False) -> None:
+def cmd_reap(payload: dict, now: bool = False, report_only: bool = False) -> None:
     """Hook reap, or — with `now` — the hand-run, unbudgeted version.
 
     `now` is what `reap-now` sets. It drops the throttle and the deadline and
@@ -1041,6 +1043,10 @@ def cmd_reap(payload: dict, now: bool = False) -> None:
         if held else ""
     )
     if not artifacts and not removable:
+        if report_only:
+            log(f"repo={cwd} report-only artifacts=0 worktrees_removed=0 "
+                f"elapsed={time.time() - _STARTED_AT:.1f}s{held_note}")
+            sys.exit(0)
         if held:
             log(f"repo={cwd} {'reap-now ' if now else ''}artifacts=0 worktrees_removed=0{held_note}")
         # Nothing to do, whether or not the budget ran out. plan() has no resume
@@ -1086,6 +1092,7 @@ def cmd_reap(payload: dict, now: bool = False) -> None:
     freed_kb = 0
     unmeasured = False
     n_art = 0
+    n_would_art = n_would_wt = 0
     for wt_path, target in artifacts:
         if past_deadline():
             truncated = True
@@ -1097,6 +1104,10 @@ def cmd_reap(payload: dict, now: bool = False) -> None:
         # the whole plan phase took — and a build started in that window would
         # lose its tree, the exact failure the deep check exists to prevent.
         if recently_touched(target, ARTIFACT_IDLE_HOURS):
+            continue
+        if report_only:
+            n_would_art += 1
+            log(f"would remove artifact={target} worktree={wt_path}")
             continue
         # Measure before deleting, and only with budget to spare — a full walk of
         # a node_modules runs ~0.5s. No budget means no number, never a guess.
@@ -1132,6 +1143,10 @@ def cmd_reap(payload: dict, now: bool = False) -> None:
             break
         if not still_eligible(path):
             continue
+        if report_only:
+            n_would_wt += 1
+            log(f"would remove worktree={path} branch={_branch}")
+            continue
         # No --force: a tree that turned dirty since planning must survive.
         if git_ok(["worktree", "remove", path], cwd, timeout=REMOVE_TIMEOUT, clip=False):
             n_wt += 1
@@ -1155,12 +1170,17 @@ def cmd_reap(payload: dict, now: bool = False) -> None:
     # less work behind, so the next one gets further; a run that freed nothing
     # would repeat itself, so it arms the throttle and logs why.
     progressed = n_art or n_wt
-    if not (truncated and progressed):
+    if not report_only and not (truncated and progressed):
         touch_stamp(cd)
+    would_note = (
+        f"would_remove_artifacts={n_would_art} would_remove_worktrees={n_would_wt} "
+        if report_only else ""
+    )
     log(
-        f"repo={cwd} {'reap-now ' if now else ''}"
+        f"repo={cwd} {'reap-now ' if now else ''}{'report-only ' if report_only else ''}"
         f"artifacts={n_art} worktrees_removed={n_wt} "
-        f"freed{'>=' if unmeasured else '='}{freed_kb // 1024}MB "
+        + would_note
+        + f"freed{'>=' if unmeasured else '='}{freed_kb // 1024}MB "
         f"elapsed={time.time() - _STARTED_AT:.1f}s{held_note}"
         + (
             f" TRUNCATED at {DEADLINE_SECONDS}s budget"
@@ -1227,17 +1247,36 @@ def cmd_report(payload: dict) -> None:
 
 def main() -> None:
     mode = sys.argv[1] if len(sys.argv) > 1 else "reap"
+    env_mode = os.environ.get("WORKTREE_REAPER_MODE")
+    report_only = (
+        env_mode == "report"
+        or (mode == "reap" and len(sys.argv) == 3 and sys.argv[2] == "--report-only")
+    )
     if mode == "report":
         # Never touches stdin: run by hand from a shell, not by a hook.
         cmd_report({"cwd": sys.argv[2] if len(sys.argv) > 2 else os.getcwd()})
-    elif mode == "reap-now":
+    elif (mode == "reap-now" and env_mode in (None, "reap")
+          and (len(sys.argv) < 3 or not sys.argv[2].startswith("-"))):
         # Hand-run like report, so it takes the repo from argv rather than a
         # payload and never touches stdin either.
         cmd_reap({"cwd": sys.argv[2] if len(sys.argv) > 2 else os.getcwd()}, now=True)
-    elif mode == "closeout":
+    elif (mode == "closeout" and env_mode in (None, "reap")
+          and len(sys.argv) == 2):
         cmd_closeout(read_payload(log_closeout))
+    elif mode == "reap" and env_mode not in (None, "reap", "report"):
+        cmd_report({"cwd": os.getcwd()})
+    elif mode == "reap" and (
+        len(sys.argv) in (1, 2)
+        or (len(sys.argv) == 3 and not sys.argv[2].startswith("-"))
+        or report_only
+    ):
+        cmd_reap(read_payload(log), report_only=report_only)
+    elif mode == "reap":
+        # A mistyped flag is a report-only pass, never a destructive one.
+        cmd_reap(read_payload(log), report_only=True)
     else:
-        cmd_reap(read_payload(log))
+        # An unknown mode is a visible report, never a reap fallback.
+        cmd_report({"cwd": os.getcwd()})
 
 
 if __name__ == "__main__":

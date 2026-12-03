@@ -583,6 +583,79 @@ class ReapNowTests(_RepoFixture):
         self.assertNotIn("artifacts=", line)
 
 
+class ReportOnlyTests(_RepoFixture):
+    def setUp(self) -> None:
+        super().setUp()
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("worktree_reaper_report", SCRIPT)
+        self.reaper = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.reaper)
+        self.reaper.LOG_PATH = self.log
+
+    def test_report_only_logs_the_plan_without_rmtree_or_stamp(self) -> None:
+        self.ignore("node_modules/")
+        worktree = self.add_worktree("report-only")
+        target = worktree / "node_modules"
+        target.mkdir()
+        (target / "blob.bin").write_bytes(b"x")
+        backdate(target)
+        self.reaper.ARTIFACT_IDLE_HOURS = 0
+
+        with mock.patch.object(self.reaper.shutil, "rmtree") as rmtree, \
+             mock.patch.object(self.reaper, "git_ok") as git_ok:
+            with self.assertRaises(SystemExit) as exited:
+                self.reaper.cmd_reap({"cwd": str(self.root)}, report_only=True)
+        self.assertEqual(exited.exception.code, 0)
+
+        self.assertTrue(target.exists())
+        rmtree.assert_not_called()
+        self.assertFalse(
+            any(call.args[0][:2] == ["worktree", "remove"] for call in git_ok.call_args_list)
+        )
+        self.assertIn("would remove artifact=", self.log.read_text(encoding="utf-8"))
+        common = Path(self.git("rev-parse", "--absolute-git-dir", cwd=self.root))
+        self.assertFalse((common / ".claude-sessions" / ".last-reap").exists())
+
+    def test_env_report_mode_is_report_only(self) -> None:
+        self.ignore("node_modules/")
+        worktree = self.add_worktree("mistyped-flag")
+        target = worktree / "node_modules"
+        target.mkdir()
+        (target / "blob.bin").write_bytes(b"x")
+        backdate(target)
+        log = self.reap(
+            mode="reap",
+            idle_hours="0",
+            extra_env={"WORKTREE_REAPER_MODE": "report"},
+        )
+        self.assertTrue(target.exists())
+        self.assertIn("would remove artifact=", log)
+
+    def test_mistyped_reap_flag_is_report_only(self) -> None:
+        self.ignore("node_modules/")
+        worktree = self.add_worktree("mistyped-flag")
+        target = worktree / "node_modules"
+        target.mkdir()
+        (target / "blob.bin").write_bytes(b"x")
+        backdate(target)
+        environment = os.environ.copy()
+        environment["WORKTREE_REAPER_LOG"] = str(self.log)
+        environment["WORKTREE_REAPER_ARTIFACT_IDLE_HOURS"] = "0"
+        subprocess.run(
+            [sys.executable, str(SCRIPT), "reap", "--repot-only"],
+            cwd=self.root,
+            check=True,
+            capture_output=True,
+            text=True,
+            env=environment,
+            stdin=subprocess.DEVNULL,
+            timeout=CHILD_TIMEOUT_SECONDS,
+        )
+        self.assertTrue(target.exists())
+        self.assertIn("would remove artifact=", self.log.read_text(encoding="utf-8"))
+
+
 class RecentlyTouchedPruneTests(unittest.TestCase):
     """The removal-path scan prunes ARTIFACT_DIRS with -path, so a nested entry
     is actually excluded. The old -name form could never match a slash."""
