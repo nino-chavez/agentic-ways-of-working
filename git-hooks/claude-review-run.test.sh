@@ -229,6 +229,16 @@ for url in git@github.com:mine/app.git git@work-alias:mine/app.git; do
     echo "  FAIL  an ssh remote the list can check is allowed: $url"; fail=$((fail+1))
   fi
 done
+printf '%s/*\ngithub.com/mine/*\n!gitlab.client.com/*/*\n' "$TMP" > "$CLAUDE_REVIEW_ALLOW"
+for want in yes:git@github.com:mine/app.git no:git@work-alias:client/app.git; do
+  git -C "$TMP/other" remote set-url origin "${want#*:}"
+  got=no; bash "$RUNNER" --allowed "$TMP/other" 2>/dev/null && got=yes
+  if [ "$got" = "${want%%:*}" ]; then
+    echo "  PASS  a whole-host deny and an ssh remote"; pass=$((pass+1))
+  else
+    echo "  FAIL  a whole-host deny and an ssh remote: $want"; fail=$((fail+1))
+  fi
+done
 git -C "$TMP/other" remote set-url origin https://github.com/owner/ok.git
 ln -s "$TMP" "$TMP/alias"
 for deny in "$TMP/alias/other" "$TMP/alias/oth*" "$TMP/alias/*" "$(printf %s "$TMP/OTHER")"; do

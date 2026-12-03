@@ -127,10 +127,16 @@ try:
                     for deny, p in patterns for q in spellings(p) for place in places)
     remote_deny = any(deny and not p.startswith('/') and matches(p.lower(), r) for deny, p in patterns for r in remotes)
     # An ssh host can be an alias from ~/.ssh/config (`git@github.com-work:owner/repo`), and
-    # nothing in its spelling says so. So a deny covers its owner/repo on every ssh host.
-    if any(deny and not p.startswith('/') and matches(p.lower().split('/', 1)[1], r.split('/', 1)[1])
-           for deny, p in patterns for r in ssh_remotes):
-        remote_deny = True
+    # nothing in its spelling says so. So a deny covers its owner/repo on every ssh host. A
+    # deny of a whole host names no owner to compare, so there the remote needs its own allow
+    # line, with the host spelled out.
+    def vouched(r):
+        return any(not deny and not p.startswith('/') and not re.search(r'[*?]', p.split('/')[0])
+                   and matches(p.lower(), r) for deny, p in patterns)
+    for owner_repo in [p.lower().split('/', 1)[1] for deny, p in patterns if deny and not p.startswith('/')]:
+        whole_host = not re.search(r'[^*?/]', owner_repo)
+        if any(matches(owner_repo, r.split('/', 1)[1]) and not (whole_host and vouched(r)) for r in ssh_remotes):
+            remote_deny = True
     all_allowed = bool(remotes) and all(remote_allowed(r) for r in remotes)
     if path_deny or remote_deny or not (path_allow or all_allowed):
         raise ValueError()
