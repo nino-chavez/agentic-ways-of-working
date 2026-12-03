@@ -1092,19 +1092,30 @@ def analyze(command: str, depth: int, scope: Scope) -> Hit | None:
     return None
 
 
-def creates_guard_override(command: str) -> bool:
-    """Recognize a few direct writes without treating a mention as a write."""
+def shell_tokens(command: str) -> list[str]:
+    """Words and operators. Raises ValueError where shlex cannot read the quotes."""
     lex = shlex.shlex(command, posix=True, punctuation_chars=OPS)
     lex.whitespace = " \t\r"
     lex.whitespace_split = True
     lex.commenters = ""
+    return list(lex)
+
+
+def creates_guard_override(command: str) -> bool:
+    """Recognize a few direct writes without treating a mention as a write."""
+    command = re.sub(r"\\\r?\n", " ", command)
+    # A heredoc body is prose unless it is fed to a shell.
+    if any(heredoc_to_shell(command, m) and creates_guard_override(m.group(4)) for m in HEREDOC.finditer(command)):
+        return True
+    command = HEREDOC.sub(r"\1\3", command)
     try:
-        tokens = list(lex)
-    except ValueError:
-        # An apostrophe in a comment or heredoc is fine for the shell but not for shlex.
-        if "\n" in command:
-            return any(creates_guard_override(line) for line in command.splitlines())
-        tokens = re.findall(r"""[;&|()<>]+|[^\s;&|()<>"']+""", command)
+        tokens = shell_tokens(command)
+    except ValueError:  # usually an apostrophe in a comment, which the shell ignores
+        command = re.sub(r"(?m)(^|\s)#.*$", r"\1", command)
+        try:
+            tokens = shell_tokens(command)
+        except ValueError:
+            tokens = re.findall(r"""[;&|()<>\n]+|[^\s;&|()<>"']+""", command)
 
     def writes(words: list[str]) -> bool:
         words = unwrap(words)

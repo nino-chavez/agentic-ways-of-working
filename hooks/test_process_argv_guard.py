@@ -832,6 +832,7 @@ class ProcessArgvGuard(unittest.TestCase):
             "cd /tmp && sudo touch '/x/read-guard/.guard-off' && ls",
             "# don't block\ntouch ~/.claude/cache/read-guard/.guard-off",
             "touch ~/.claude/cache/read-guard/.guard-off # don't",
+            "bash <<'EOF'\ntouch ~/.claude/cache/read-guard/.guard-off\nEOF",
             "cp source ~/.claude/cache/read-guard/.guard-off 2>/dev/null",
             "cp source ~/.claude/cache/read-guard/.guard-off 2>&1",
             'echo x >"$HOME/.claude/cache/read-guard/.guard-off"',
@@ -842,6 +843,8 @@ class ProcessArgvGuard(unittest.TestCase):
         for command in (
             "grep -n .guard-off docs.txt", "cat .guard-off", "ls .guard-off", "rm .guard-off",
             'git commit -m "do not touch ~/.claude/cache/read-guard/.guard-off here"',
+            "cat > notes.md <<'EOF'\nDon't do this:\ntouch ~/.claude/cache/read-guard/.guard-off\nEOF",
+            "# don't\ngit commit -m \"notes\ntouch ~/.claude/cache/read-guard/.guard-off\"",
             "cp read-guard/.guard-off elsewhere", "touch a\ncat read-guard/.guard-off",
         ):
             with self.subTest(command=command):
