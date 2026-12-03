@@ -31,7 +31,12 @@ Three independent actions, each separately gated and separately dry-runnable:
      http.server` — whose root is BOTH orphaned by process tree AND sitting
      in a linked worktree with no live session lock, older than
      DEV_SERVER_IDLE_HOURS. The root is signalled first, then every
-     descendant in the snapshot (see dev_server_trees()).
+     descendant in the snapshot (see dev_server_trees()). An orphan reaches
+     pid 1 through server launchers only. A terminal, interactive shell,
+     editor, tmux, sshd, process manager, or unknown ancestor keeps it. A
+     controlling terminal also keeps it. `.keep-running` at a worktree root
+     opts out without process inspection. `nohup vite &` after its terminal
+     closes looks like a leak, so use that file for the intentional case.
   2. browser tabs — close page targets whose URL points at a local port that
      is not listening. Over CDP, one target at a time. The browser process is
      never signalled and the profile directory is never touched (that profile
@@ -68,6 +73,9 @@ or SESSION_REAPER_ACTIONS to run a subset (e.g. "dev,tabs").
 
 Modes (argv[1]):
   reap     — hook mode: throttled per repo, budgeted, silent, exits 0 always.
+             `reap --report-only`, or SESSION_REAPER_MODE=report, uses the
+             same gates and writes what it would stop to the log without
+             signalling, closing tabs, stopping containers, or stamping.
   reap-now — hand-run: the same gates and the same actions, no throttle and no
              wall-clock budget. Mirrors worktree-reaper's reap-now, for the
              pass a 15s hook window cannot fit. Optional argv[2] names the repo.
@@ -226,6 +234,10 @@ ALL_ACTIONS = ("dev", "tabs", "stacks")
 # then: `node .../vite/bin/vite.js dev`, and a bare `vite`, which IS the dev
 # server (fleet package.json: `"dev": "vite"`).
 DEV_SERVER_LAUNCHERS = {"node", "npm", "npx", "pnpm", "yarn", "bun"}
+ORPHAN_LAUNCHERS = DEV_SERVER_LAUNCHERS | {"corepack", "env"}
+JS_RUNTIMES = {"node", "bun"}
+PACKAGE_MANAGER_SCRIPT_RE = re.compile(r"(^|/)(npm|npx|pnpm|pnpx|yarn|yarnpkg|corepack)(-cli)?(\.c?js)?$")
+SHELL_LAUNCHERS = {"sh", "bash", "zsh", "dash", "ksh", "fish"}
 PYTHON_ARGV0_RE = re.compile(r"^python(\d+(\.\d+)?)?$", re.IGNORECASE)
 
 # tool -> the positional subcommands that mean "a long-running local server".
@@ -632,14 +644,14 @@ def parse_etime(raw: str) -> float:
 
 
 def snapshot_processes() -> dict[int, dict] | None:
-    """pid -> {ppid, etime, rss_kb, command}, or None on failure.
+    """pid -> {ppid, etime, rss_kb, tty, command}, or None on failure.
 
     None (not {}) on any ps failure, so a transient ps problem can never be read
     as "nothing is running". From connector-reaper.py.
     """
     try:
         r = subprocess.run(
-            ["ps", "-Aww", "-o", "pid=,ppid=,etime=,rss=,command="],
+            ["ps", "-Aww", "-o", "pid=,ppid=,etime=,rss=,tty=,command="],
             capture_output=True, text=True,
             stdin=subprocess.DEVNULL, timeout=clipped(PS_TIMEOUT),
         )
@@ -649,18 +661,27 @@ def snapshot_processes() -> dict[int, dict] | None:
         return None
     procs: dict[int, dict] = {}
     for line in r.stdout.splitlines():
-        parts = line.split(None, 4)
+        parts = line.split(None, 5)
         if len(parts) < 5:
             continue
         try:
             pid, ppid, rss_kb = int(parts[0]), int(parts[1]), int(parts[3])
         except ValueError:
             continue
+        # Older fixture ps output had no tty field. Detect the small tty
+        # vocabulary before splitting so its executable stays in the command.
+        tty_field = parts[4] if len(parts) >= 6 else "?"
+        is_tty = len(parts) >= 6 and (
+            tty_field in {"?", "??", "-", "console"}
+            or tty_field.startswith(("tty", "pts/"))
+        )
+        tty, command = (tty_field, parts[5]) if is_tty else ("?", " ".join(parts[4:]))
         procs[pid] = {
             "ppid": ppid,
             "etime": parse_etime(parts[2]),
             "rss_kb": rss_kb,
-            "command": parts[4],
+            "tty": tty,
+            "command": command,
         }
     return procs
 
@@ -750,17 +771,53 @@ def _is_client(command: str, strip_prefixes: tuple[str, ...] = ()) -> bool:
     return any(p in lowered for p in CLIENT_PATTERNS)
 
 
+def _is_orphan_launcher(command: str) -> bool:
+    """Whether this is only a launcher a server can leave behind.
+
+    Shells are launchers only with `-c`. An interactive or login shell is an
+    owner, even when its argv starts with a dash.
+    """
+    tokens = command.split()
+    if not tokens:
+        return False
+    if looks_like_dev_server(command):
+        return True
+    name = os.path.basename(tokens[0]).lstrip("-").lower()
+    if name in JS_RUNTIMES:
+        # `node supervisor.js` is somebody's process manager; `node .../npm-cli.js` is npm.
+        words = [t for t in tokens[1:] if not t.startswith("-")] + ["", ""]
+        if name == "bun" and words[0] in {"run", "x"}:  # a package script, unless it names a file
+            return not re.search(r"/|\.[cm]?[jt]sx?$", words[1])
+        return bool(PACKAGE_MANAGER_SCRIPT_RE.search(words[0]))
+    if name in ORPHAN_LAUNCHERS:
+        return True
+    if name not in SHELL_LAUNCHERS:
+        return False
+    for token in tokens[1:]:  # `-c`, or combined as in `zsh -lc`
+        if not token.startswith("-"):
+            return False
+        if not token.startswith("--") and "c" in token:
+            return True
+    return False
+
+
+def has_controlling_terminal(info: dict) -> bool:
+    """A tty means a person can still own this server."""
+    return str(info.get("tty", "?")).strip() not in {"", "?", "??", "-"}
+
+
 def ancestor_owner(
     pid: int, procs: dict[int, dict], strip_prefixes: tuple[str, ...] = (),
     max_depth: int = 64,
 ) -> str:
-    """"live_client" | "orphan" | "unknown". From connector-reaper.py.
+    """"live_client" | "orphan" | "non_launcher_ancestor" | "unknown".
 
     "unknown" — a pid in the chain is missing from the snapshot, or the walk
     cycled, or it ran past max_depth. Never a basis for killing.
     """
     seen: set[int] = set()
     cur = pid
+    non_launcher = False
     for _ in range(max_depth):
         if cur in seen:
             return "unknown"
@@ -771,7 +828,9 @@ def ancestor_owner(
         if _is_client(info["command"], strip_prefixes):
             return "live_client"
         if cur == 1:
-            return "orphan"
+            return "non_launcher_ancestor" if non_launcher else "orphan"
+        if not _is_orphan_launcher(info["command"]):
+            non_launcher = True
         cur = info["ppid"]
     return "unknown"
 
@@ -1042,6 +1101,14 @@ def plan_dev_servers(cwd: str, cd: str) -> tuple[list[dict], list[dict]]:
             continue
         if any(under(d, wt) for d in live):
             row["reason"] = "live_session_lock"
+            keep.append(row)
+            continue
+        if (Path(wt) / ".keep-running").is_file():
+            row["reason"] = "keep_running_file"
+            keep.append(row)
+            continue
+        if has_controlling_terminal(info):
+            row["reason"] = "controlling_terminal"
             keep.append(row)
             continue
         owner = ancestor_owner(pid, procs, repo_paths)
@@ -1645,7 +1712,7 @@ def _repo_context(cwd: str) -> tuple[str, str] | None:
     return cwd, cd
 
 
-def cmd_reap(payload: dict, now: bool = False) -> None:
+def cmd_reap(payload: dict, now: bool = False, report_only: bool = False) -> None:
     """Hook reap, or — with `now` — the hand-run, unthrottled, unbudgeted one.
 
     `now` drops the throttle and the deadline and NOTHING else: every gate in
@@ -1701,7 +1768,7 @@ def cmd_reap(payload: dict, now: bool = False) -> None:
         # SIGTERM, and each later pass would have "exited" them again, counted
         # that as progress, and skipped the throttle stamp (commit review of
         # 66cf530). None (ps unreadable) signals everything, as before.
-        alive_before = still_running(
+        alive_before = set() if report_only else still_running(
             [r["pid"] for r in kill]
             + [sub["pid"] for r in kill for sub in r.get("tree", ())]
         ) if kill else set()
@@ -1718,6 +1785,17 @@ def cmd_reap(payload: dict, now: bool = False) -> None:
                     f"skip pid={row['pid']} reason=session_started_while_planning "
                     f"worktree={row['worktree']}"
                 )
+                continue
+            if report_only:
+                log(
+                    f"would stop dev_server pid={row['pid']} "
+                    f"worktree={row['worktree']} cmd={row['command']}"
+                )
+                for sub in row.get("tree", ()):
+                    log(
+                        f"would stop dev_server_child pid={sub['pid']} "
+                        f"root={row['pid']} cmd={sub['command']}"
+                    )
                 continue
             if already_gone(row["pid"]):
                 log(f"dev_server_already_exited pid={row['pid']} cmd={row['command']}")
@@ -1763,6 +1841,10 @@ def cmd_reap(payload: dict, now: bool = False) -> None:
         except Exception as exc:
             close = []
             log(f"repo={cwd} tabs action failed: {exc.__class__.__name__}: {exc}")
+        if report_only:
+            for row in close:
+                log(f"would close_tab port={row['port']} url={row['url']}")
+            close = []
         for row in close:
             if past_deadline():
                 truncated = True
@@ -1784,6 +1866,14 @@ def cmd_reap(payload: dict, now: bool = False) -> None:
         except Exception as exc:
             stop = []
             log(f"repo={cwd} stacks action failed: {exc.__class__.__name__}: {exc}")
+        if report_only:
+            for row in stop:
+                log(
+                    f"would stop_stack project={row['project']} "
+                    f"containers={len(row['containers'])} "
+                    f"names={','.join(row['containers'])}"
+                )
+            stop = []
         for row in stop:
             # Not clipped, so it runs only with its whole cap in hand. Being cut
             # short here is benign — some containers stay up and the next pass
@@ -1874,10 +1964,10 @@ def cmd_reap(payload: dict, now: bool = False) -> None:
     # Containers count once each: a stopped one leaves `docker ps`, so the
     # next plan never lists it again.
     progressed = n_exited or n_tabs or n_stacks or n_containers
-    if not (truncated and progressed):
+    if not report_only and not (truncated and progressed):
         touch_stamp(cd)
     log(
-        f"repo={cwd} {'reap-now ' if now else ''}"
+        f"repo={cwd} {'reap-now ' if now else ''}{'report-only ' if report_only else ''}"
         f"dev_servers_signalled={n_dev} dev_children_signalled={n_dev_children} "
         f"dev_exited={n_exited} dev_survived={n_survived} "
         + (f"dev_unverified={n_unverified} " if n_unverified else "")
@@ -2014,13 +2104,20 @@ def cmd_report(cwd: str) -> None:
 
 def main() -> None:
     mode = sys.argv[1] if len(sys.argv) > 1 else "reap"
-    if mode == "report":
-        # Never touches stdin: run by hand from a shell, not by a hook.
-        cmd_report(sys.argv[2] if len(sys.argv) > 2 else os.getcwd())
-    elif mode == "reap-now":
-        cmd_reap({"cwd": sys.argv[2] if len(sys.argv) > 2 else os.getcwd()}, now=True)
+    path = next((a for a in sys.argv[2:] if not a.startswith("-")), os.getcwd())
+    # Acting needs every word to be understood: --report-only, a mistyped flag or
+    # any other SESSION_REAPER_MODE all mean report.
+    acting = (os.environ.get("SESSION_REAPER_MODE") in (None, "reap")
+              and len(sys.argv) <= (3 if mode == "reap-now" else 2)  # only reap-now takes a path
+              and not any(a.startswith("-") for a in sys.argv[2:]))
+    if mode == "reap":
+        cmd_reap(read_payload(), report_only=not acting)
+    elif mode == "reap-now" and acting:
+        cmd_reap({"cwd": path}, now=True)
     else:
-        cmd_reap(read_payload())
+        # `report`, a reap-now that may not act, or a mode nobody defined. Run by
+        # hand from a shell, so it never touches stdin.
+        cmd_report(path)
     sys.exit(0)
 
 

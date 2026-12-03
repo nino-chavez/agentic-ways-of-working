@@ -83,8 +83,14 @@ def tearDownModule() -> None:
     faulthandler.cancel_dump_traceback_later()
 
 
-def proc(ppid: int, command: str, etime: float = 7200.0, rss_kb: int = 1000) -> dict:
-    return {"ppid": ppid, "etime": etime, "rss_kb": rss_kb, "command": command}
+def proc(
+    ppid: int, command: str, etime: float = 7200.0, rss_kb: int = 1000,
+    tty: str = "?",
+) -> dict:
+    return {
+        "ppid": ppid, "etime": etime, "rss_kb": rss_kb,
+        "tty": tty, "command": command,
+    }
 
 
 def phased(before, after):
@@ -413,6 +419,16 @@ class AncestorOwnerTests(unittest.TestCase):
         procs = {10: proc(20, "node vite dev"), 20: proc(10, "other")}
         self.assertEqual(sr.ancestor_owner(10, procs), "unknown")
 
+    def test_interactive_shell_is_not_a_server_launcher(self) -> None:
+        procs = {
+            1: proc(0, "/sbin/launchd"),
+            2: proc(1, "Terminal"),
+            3: proc(2, "login -fp user"),
+            4: proc(3, "-zsh"),
+            5: proc(4, "node /r/node_modules/.bin/vite dev"),
+        }
+        self.assertEqual(sr.ancestor_owner(5, procs), "non_launcher_ancestor")
+
 
 class ParsingTests(unittest.TestCase):
     def test_etime_forms(self) -> None:
@@ -619,6 +635,70 @@ class DevServerPlanTests(_RepoFixture):
         kill, keep = self.plan_dev()
         self.assertEqual(kill, [])
         self.assertEqual(keep[0]["reason"], "ancestor_live_client")
+
+    def test_terminal_login_shell_server_is_kept(self) -> None:
+        """Before this safeguard, this table reached pid 1 as `orphan`."""
+        wt = self.add_worktree("human-terminal")
+        procs = {
+            1: proc(0, "/sbin/launchd"),
+            20: proc(1, "Terminal"),
+            21: proc(20, "login -fp user"),
+            22: proc(21, "-zsh"),
+            300: proc(22, f"node {wt}/node_modules/.bin/vite dev --port 5213"),
+        }
+        self.stub_processes(procs, {300: str(wt)})
+        kill, keep = self.plan_dev()
+        self.assertEqual(kill, [])
+        self.assertEqual(keep[0]["reason"], "ancestor_non_launcher_ancestor")
+
+    def test_tmux_editor_and_sshd_ancestors_keep_servers(self) -> None:
+        for name, ancestor in (
+            ("tmux", "tmux: server"),
+            ("node-supervisor", "node /srv/my-supervisor.js"),
+            ("bun-supervisor", "bun run /srv/supervisor.ts"),
+            ("vscode", "/Applications/Visual Studio Code.app/Contents/MacOS/Electron"),
+            ("sshd", "sshd: user@ttys001"),
+        ):
+            with self.subTest(name=name):
+                wt = self.add_worktree(name)
+                procs = {
+                    1: proc(0, "/sbin/launchd"),
+                    20: proc(1, ancestor),
+                    300: proc(20, f"node {wt}/node_modules/.bin/vite dev --port 5213"),
+                }
+                self.stub_processes(procs, {300: str(wt)})
+                kill, keep = self.plan_dev()
+                self.assertEqual(kill, [])
+                self.assertEqual(keep[0]["reason"], "ancestor_non_launcher_ancestor")
+
+    def test_launcher_chain_reparented_to_pid_one_is_planned_for_kill(self) -> None:
+        wt = self.add_worktree("launcher-leak")
+        procs = {
+            1: proc(0, "/sbin/launchd"),
+            20: proc(1, "node /opt/homebrew/lib/node_modules/npm/bin/npx-cli.js vite dev"),
+            21: proc(20, "/bin/zsh -lc vite dev --port 5213"),
+            300: proc(21, f"node {wt}/node_modules/.bin/vite dev --port 5213"),
+        }
+        self.stub_processes(procs, {20: str(wt)})
+        kill, _keep = self.plan_dev()
+        self.assertEqual([row["pid"] for row in kill], [20])
+
+    def test_controlling_terminal_keeps_a_server(self) -> None:
+        wt = self.add_worktree("tty")
+        procs = self._orphan_server(wt)
+        procs[300]["tty"] = "ttys001"
+        self.stub_processes(procs, {300: str(wt)})
+        kill, keep = self.plan_dev()
+        self.assertEqual(kill, [])
+        self.assertEqual(keep[0]["reason"], "controlling_terminal")
+
+    def test_keep_running_file_keeps_a_server(self) -> None:
+        wt = self.add_worktree("keep-running")
+        (wt / ".keep-running").touch()
+        self.stub_processes(self._orphan_server(wt), {300: str(wt)})
+        kill, keep = self.plan_dev()
+        self.assertEqual(kill, [])
+        self.assertEqual(keep[0]["reason"], "keep_running_file")
 
     def test_the_main_checkout_is_never_killed(self) -> None:
         procs = dict(self.ORPHAN_TREE)
@@ -1451,6 +1531,40 @@ class CliTests(_RepoFixture):
         self.assertIn("pid=300", r.stdout)
         self.assertIn("dev servers to SIGTERM (1)", r.stdout)
         self.assertFalse(self.log.exists(), "report must not write the reap log")
+
+    def test_report_only_uses_hook_gates_without_signalling_or_stamping(self) -> None:
+        self.isolate_in_process()
+        row = {
+            "pid": 300, "age_s": 7200.0, "rss_kb": 1000,
+            "command": "node vite dev", "worktree": str(self.wt), "tree": [],
+        }
+        saved = (sr.plan_dev_servers, sr.plan_tabs, sr.plan_stacks, sr.kill_pid,
+                 sr.close_tab, sr.stop_stack, sr.docker)
+        called: list[str] = []
+        sr.plan_dev_servers = lambda cwd, cd: ([row], [])
+        sr.plan_tabs = lambda: ([{"id": "tab", "port": 5198, "url": "http://localhost:5198"}], [])
+        sr.plan_stacks = lambda *args, **kwargs: ([{"project": "demo", "containers": ["supabase_db_demo"]}], [])
+        sr.kill_pid = lambda pid: called.append("kill") or True
+        sr.close_tab = lambda target: called.append("close") or True
+        sr.stop_stack = lambda containers: called.append("stop") or {}
+        sr.docker = lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("docker"))
+        try:
+            sr.cmd_reap({"cwd": str(self.root)}, report_only=True)
+        finally:
+            (sr.plan_dev_servers, sr.plan_tabs, sr.plan_stacks, sr.kill_pid,
+             sr.close_tab, sr.stop_stack, sr.docker) = saved
+        text = self.log.read_text(encoding="utf-8")
+        self.assertEqual(called, [])
+        self.assertIn("would stop dev_server pid=300", text)
+        self.assertIn("would close_tab", text)
+        self.assertIn("would stop_stack project=demo", text)
+        self.assertFalse((self.locks / sr.STAMP_FILENAME).exists())
+
+    def test_mistyped_reap_flag_is_report_only(self) -> None:
+        r = self.run_cli("reap", "--repot-only")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("would stop dev_server pid=300", self.log.read_text(encoding="utf-8"))
+        self.assertFalse((self.locks / sr.STAMP_FILENAME).exists())
 
     def test_report_never_prints_argv_secrets_for_a_root_or_its_tree(self) -> None:
         """The secrets sit BEFORE the worktree path on purpose: safe_cmd caps a
