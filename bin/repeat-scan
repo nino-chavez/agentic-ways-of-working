@@ -191,20 +191,32 @@ def transcript_lines(path):
             raise Unreadable(errors.read(200).decode(errors="replace").strip() or f"zstd stopped with status {status}")
 
 
+def line_count(path):
+    """How much of a session a copy holds. One that cannot be read ranks first, so its gap is reported and not hidden."""
+    try:
+        return sum(1 for _ in transcript_lines(path))
+    except Unreadable:
+        return float("inf")
+    except OSError:
+        return -1
+
+
 def codex_files(roots):
-    """Every Codex transcript under the roots, once. The plain file wins when both forms exist, as it does in Codex."""
-    found = {}
+    """Every Codex transcript under the roots, once. In one folder the plain file wins over the compressed one, as it does in Codex."""
+    found = {}  # rollout name -> the copy in each folder
     for root in roots:
         for path in sorted(glob.glob(os.path.join(root, "**", "*.jsonl*"), recursive=True)):
             plain = path[:-4] if path.endswith(".zst") else path
             if not plain.endswith(".jsonl"):
                 continue
             # A rollout's name holds its start time and session id, so the same name in two folders is one transcript.
-            name = os.path.basename(plain)
-            key = name if name.startswith("rollout-") else plain
-            if key not in found or (path == plain and found[key][1].endswith(".zst")):
-                found[key] = (root, path)
-    return list(found.values())
+            folder, name = os.path.split(plain)
+            copies = found.setdefault(name if name.startswith("rollout-") else plain, {})
+            if folder not in copies or path == plain:
+                copies[folder] = (root, path)
+    # Codex has left a file holding only the first line in sessions/ after archiving a thread, so the longest copy wins.
+    return [max(copies.values(), key=lambda c: (line_count(c[1]), not c[1].endswith(".zst"))) if len(copies) > 1 else copies.popitem()[1]
+            for copies in found.values()]
 
 
 def load_patterns(path):
