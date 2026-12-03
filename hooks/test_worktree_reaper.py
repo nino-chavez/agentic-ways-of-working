@@ -100,7 +100,7 @@ class _RepoFixture(unittest.TestCase):
         environment["WORKTREE_REAPER_ARTIFACT_IDLE_HOURS"] = idle_hours
         environment.update(extra_env or {})
         subprocess.run(
-            [sys.executable, str(SCRIPT), mode, str(self.root)],
+            [sys.executable, str(SCRIPT), mode, *([str(self.root)] if mode == "reap-now" else [])],
             cwd=self.root,
             check=True,
             capture_output=True,
@@ -655,17 +655,18 @@ class ReportOnlyTests(_RepoFixture):
         environment = os.environ.copy()
         environment["WORKTREE_REAPER_LOG"] = str(self.log)
         environment["WORKTREE_REAPER_ARTIFACT_IDLE_HOURS"] = "0"
-        subprocess.run(
-            [sys.executable, str(SCRIPT), "reap", "--repot-only"],
-            cwd=self.root,
-            check=True,
-            capture_output=True,
-            text=True,
-            env=environment,
-            stdin=subprocess.DEVNULL,
-            timeout=CHILD_TIMEOUT_SECONDS,
-        )
-        self.assertTrue(target.exists())
+        for word in ("--repot-only", "report"):
+            subprocess.run(
+                [sys.executable, str(SCRIPT), "reap", word],
+                cwd=self.root,
+                check=True,
+                capture_output=True,
+                text=True,
+                env=environment,
+                stdin=subprocess.DEVNULL,
+                timeout=CHILD_TIMEOUT_SECONDS,
+            )
+            self.assertTrue(target.exists(), word)
         self.assertIn("would remove artifact=", self.log.read_text(encoding="utf-8"))
 
 

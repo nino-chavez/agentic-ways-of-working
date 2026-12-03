@@ -2107,7 +2107,8 @@ def main() -> None:
     path = next((a for a in sys.argv[2:] if not a.startswith("-")), os.getcwd())
     # Acting needs every word to be understood: --report-only, a mistyped flag or
     # any other SESSION_REAPER_MODE all mean report.
-    acting = (os.environ.get("SESSION_REAPER_MODE") in (None, "reap") and len(sys.argv) <= 3
+    acting = (os.environ.get("SESSION_REAPER_MODE") in (None, "reap")
+              and len(sys.argv) <= (3 if mode == "reap-now" else 2)  # only reap-now takes a path
               and not any(a.startswith("-") for a in sys.argv[2:]))
     if mode == "reap":
         cmd_reap(read_payload(), report_only=not acting)
