@@ -432,7 +432,8 @@ DENY_SECRET = [
         '.fields[] | {label, "value"}', '.fields[] | .label as $l | .["value"]', '{title, "fields"}',
         '.fields[] | ."value"', '.title = "new"', ".title |= ascii_upcase", '.fields[0].label = "x"',
         ".id as $i | .", ".title as $t | tostring", ".title | input", ".fields[0] | .value | length, keys", ".fields | length, sort, true",
-        ".fields[] | {id} + .value | length",
+        ".fields[] | {id} + .value | length", '.fields | map(select(.label=="credential"))[0]',
+        ".fields?[0]", ".fields [0]", ".fields[0:2][0]", ".fields[length]", ".fields | map(select(.id))[length]",
         ".fields | .[]", ".title // .",
         '.fields[] | "\\(.)"', '.fields[] | select(.type=="CONCEALED")')),
     f"{ITEM_JSON} | jq -r --arg l credential '.fields[] | select(.label==$l) | .value'",
@@ -443,6 +444,8 @@ DENY_SECRET = [
     # shown on the way, whatever the last stage does
     f"op read {REF} | tee /dev/stderr | wc -c",
     f"op read {REF} >&2 | wc -c",
+    f"tee /dev/stderr <<< \"$(op read {REF})\" | wc -c",
+    f"tee /dev/stderr < <(op read {REF}) | wc -c",
     f"op read {REF} | cat >&2 | wc -c",
     f"op read {REF} | sudo tee /dev/tty >/dev/null",
     # a write prints the item back; the second is what leaked on 2026-11-30, when

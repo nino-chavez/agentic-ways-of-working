@@ -763,6 +763,7 @@ KEYCHAIN_VALUE_OPTS = set("acCdDGjlprst")
 PLAIN_FIELDS = {"notesPlain", "username", "type", "filename", "valid from", "validFrom", "expires", "hostname"}
 PLAIN = "\ue002"  # in a jq program, a select(...) that keeps plain fields only
 KEPT = "\ue003"  # any other select(...)
+TEXT = "\ue004"  # a string, or a value that is safe to print
 PLAIN_TEST = r"\s*\.(?:label|id)\s*==\s*\"([^\"]*)\"\s*"
 # Which kind of text it is: one value; a 1Password item as JSON; the item a write
 # prints back, of which a caller needs the id at most; or a password on stderr,
@@ -860,7 +861,7 @@ def jq_program(args: list[str]) -> str:
 
 
 def jq_without_text(program: str) -> str:
-    r"""Each string becomes what it interpolates: `"\(.label): x"` -> `0(.label)`.
+    r"""Each string becomes TEXT and what it interpolates: `"\(.label): x"` -> `TEXT(.label)`.
     ValueError when a quote or parenthesis never closes."""
     out, i, quoted = [], 0, False
     while i < len(program):
@@ -873,7 +874,7 @@ def jq_without_text(program: str) -> str:
         else:
             if program[i] == '"':
                 quoted = not quoted
-                out.append("0" if quoted else "")
+                out.append(TEXT if quoted else "")
             elif not quoted:
                 out.append(program[i])
             i += 1
@@ -885,26 +886,28 @@ def jq_without_text(program: str) -> str:
 # A jq program is judged by a small vocabulary, because the ways to print a whole
 # item have no end (`del(.id)`, `.title = "x"`, `.id as $i | .`, `to_entries`). Any
 # other word, operator or variable counts as printing values. Checked 2026-12-02
-# by running jq on a made-up item: of two million generated programs, none of the
-# 84,000 this allowed printed the value.
+# by running jq on a made-up item: of 1.9 million generated programs, none of the
+# 56,000 this allowed printed the value.
 JQ_WORDS = {
     "id", "title", "label", "type", "name", "href", "section", "category", "version", "created_at",
     "updated_at", "purpose", "vault", "urls", "state", "tags", "files", "size", "fields", "notesPlain",
     "length", "join", "map", "keys", "sort", "unique", "null", "empty", "true", "false"}
-JQ_SYMBOLS = re.compile(r"[\w\s.,:|?+/()\[\]{}]*")
+JQ_SYMBOLS = re.compile(rf"[A-Za-z_\s.,:|?+/()\[\]{{}}{TEXT}]*")  # no digit, so no index
 JQ_OUTPUT_KEY = re.compile(r"[A-Za-z_]\w*\s*:")
-# Where an expression begins, its input may still be the whole item or a whole
-# field, so it has to pick something out of it.
-JQ_BEGINS = re.compile(r"(?:^|[(\[,:+]|//)\s*(?=\S)")
-JQ_PICKS = re.compile(r"\.[A-Za-z_]|[\[({)\]}0-9]|(?:length|keys|null|true|false|empty)\b"
-                      r"|(?!(?:sort|unique|map|join)\b)[A-Za-z_]\w*\s*[,}:]")  # an object's key
-JQ_FIELDS = re.compile(r"\.fields\b(?:\[[^\]]*\])?\??|\bfields(?=\s*[,}])")
-JQ_FIELDS_PICKED = re.compile(r"\s*\|?\s*(?:\[|\(|map\()*\s*(?:\.[A-Za-z_]|[{0]|length\b)")
-
+JQ_SLICE = re.compile(r"\|\s*\.\[\d*:\d*\]")  # what it cuts is judged without it
 # Exact, because jq quotes the value in the error when something else takes it:
 # `.value | length, keys` and `{a} + .value | length`.
 JQ_VALUE_LENGTH = re.compile(
-    r"(^|[(\[|:,])\s*(?:\(\s*\.value\s*//\s*0\s*\)|\.value(?:\s*//\s*0)?)\s*\|\s*length\b(?=\s*(?:[)}\]|]|$))")
+    rf"(^|[(\[|:,])\s*(?:\(\s*\.value\s*//\s*{TEXT}\s*\)|\.value(?:\s*//\s*{TEXT})?)"
+    r"\s*\|\s*length\b(?=\s*(?:[)}\]|]|$))")
+# Where an expression begins, its input may still be the whole item or a whole
+# field, so it has to pick something out of it.
+JQ_BEGINS = re.compile(r"(?:^|[(\[,:+]|//)\s*(?=\S)")
+JQ_PICKS = re.compile(rf"\.[A-Za-z_]|[\[({{)\]}}{TEXT}]|(?:length|keys|null|true|false|empty)\b"
+                      r"|(?!(?:sort|unique|map|join)\b)[A-Za-z_]\w*\s*[,}:]")  # an object's key
+JQ_FIELDS = re.compile(r"\.fields\b(?:\[\])?\??|\bfields(?=\s*[,}])")
+JQ_FIELDS_PICKED = re.compile(
+    rf"\.[A-Za-z_]|\s*\|\s*(?:\[|\(|map\()*\s*(?:\.[A-Za-z_]|[{{{TEXT}]|length\b)")
 
 
 def jq_prints_values(args: list[str]) -> bool:
@@ -923,8 +926,8 @@ def jq_prints_values(args: list[str]) -> bool:
         program = jq_without_text(program)
     except ValueError:
         return True
-    program = re.sub(PLAIN + r"\s*\|\s*\.value\b", "0", program).replace(PLAIN, KEPT)
-    program = JQ_VALUE_LENGTH.sub(r"\1 0", program)
+    program = re.sub(PLAIN + r"\s*\|\s*\.value\b", TEXT, program).replace(PLAIN, KEPT)
+    program = JQ_SLICE.sub("", JQ_VALUE_LENGTH.sub(rf"\1 {TEXT}", program))
     program = re.sub(rf"\bmap\(\s*{KEPT}\s*\)", KEPT, program)
     program = re.sub(rf"\|\s*{KEPT}", "", program).replace(KEPT, ".")
     words = set(re.findall(r"[A-Za-z_]\w*", JQ_OUTPUT_KEY.sub(":", program)))
@@ -952,7 +955,7 @@ def reaches_session(stages: list[list[str]], kind: str) -> bool:
     for i, words in enumerate(stages):
         if i and not passes_on(words, kind):
             return False
-        if TO_SESSION in words or (i and "tee" in map(base, words) and any(map(SHOWN.match, words))):
+        if TO_SESSION in words or ("tee" in map(base, words) and any(map(SHOWN.match, words))):
             return True
     return not {TO_DEV_NULL, TO_FILE} & set(stages[-1])
 
