@@ -10,11 +10,14 @@ import importlib.machinery
 import importlib.util
 import io
 import json
+import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).parents[1]
 SCRIPT = ROOT / "bin/repeat-scan"
@@ -54,6 +57,21 @@ def codex_user(text, ts, msg_id=None):
     return {"type": "response_item", "timestamp": ts, "payload": payload}
 
 
+def compress(path):
+    packed = path.with_name(path.name + ".zst")
+    try:
+        from compression import zstd
+        packed.write_bytes(zstd.compress(path.read_bytes()))
+    except ImportError:
+        subprocess.run(["zstd", "-q", "-f", "-o", str(packed), str(path)], check=True, stdin=subprocess.DEVNULL, timeout=30)
+    stamp = path.stat().st_mtime
+    os.utime(packed, (stamp, stamp))
+    return packed
+
+
+CAN_COMPRESS = bool(rs.zstd_reader()) if hasattr(rs, "zstd_reader") else bool(shutil.which("zstd"))
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -70,11 +88,18 @@ class Base(unittest.TestCase):
         path = (root or self.claude / "proj") / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("".join(json.dumps(r) + "\n" for r in records))
+        return path
+
+    def pack(self, path):
+        """Compress a transcript the way Codex does: same name plus .zst, same modified time, the plain file gone."""
+        packed = compress(path)
+        path.unlink()
+        return packed
 
     def scan(self, since="2026-10-01", until="2026-12-01", any_origin=False, patterns=None):
         tally = rs.Tally(rs.load_patterns(patterns or DATA / "patterns.txt"))
         rs.scan_claude(str(self.claude), tally, since, until, any_origin)
-        rs.scan_codex([str(self.codex)], tally, since, until)
+        rs.scan_codex([str(self.codex)], tally, since, until, any_origin)
         return tally
 
     def run_main(self, *args):
@@ -217,6 +242,118 @@ class CommandTests(Base):
                                      {"type": "input_text", "text": "merge it"}]
         self.write("r.jsonl", [rec], self.codex)
         self.assertEqual(self.scan().typed["ship"]["runs"], 1)
+
+
+@unittest.skipUnless(CAN_COMPRESS, "needs Python 3.14 or newer, or the zstd command")
+class CompressedCodexTests(Base):
+    """Codex turns a rollout into .jsonl.zst about a week after its last write. Skipping those loses most of the history."""
+
+    NAME = "2026/10/02/rollout-2026-10-02T10-00-00-01a00000-0000-7000-8000-000000000001.jsonl"
+
+    def records(self):
+        ran = {"type": "event_msg", "timestamp": "2026-10-02T10:00:05Z",
+               "payload": {"type": "item_completed", "item": {"type": "CommandExecution", "id": "x1", "command": ["/bin/zsh", "-lc", "gh pr merge 7 --merge"]}}}
+        # No message ids: the reader must not lean on them to count a session once.
+        return [{"type": "session_meta", "payload": {"id": "s1", "source": "vscode"}}, codex_user("merge it", "2026-10-02T10:00:00Z"), ran]
+
+    def counts(self, **kw):
+        t = self.scan(**kw)
+        return t.typed["ship"]["runs"], t.harness["codex"], t.cmd["pr_merge"]["runs"]
+
+    def test_a_compressed_transcript_is_counted(self):
+        self.pack(self.write(self.NAME, self.records(), self.codex))
+        self.assertEqual(self.counts(), (1, 1, 1))
+
+    def test_both_forms_of_one_session_count_once(self):
+        compress(self.write(self.NAME, self.records(), self.codex))
+        self.assertEqual(self.counts(), (1, 1, 1))
+        self.assertEqual(len(rs.codex_files([str(self.codex)])), 1)
+
+    def test_the_plain_file_wins_when_both_forms_exist(self):
+        path = self.write(self.NAME, self.records(), self.codex)
+        compress(path)  # the older copy; the session was then resumed in the plain file
+        self.write(self.NAME, self.records() + [codex_user("merge it", "2026-10-03T10:00:00Z")], self.codex)
+        self.assertEqual(self.counts(), (2, 2, 1))
+
+    def test_one_session_in_two_folders_counts_once(self):
+        archived = self.root / "archived"
+        self.pack(self.write(self.NAME, self.records(), self.codex))
+        plain = self.write(Path(self.NAME).name, self.records(), archived)
+        self.assertEqual(rs.codex_files([str(self.codex), str(archived)]), [(str(archived), str(plain))])
+
+    def test_a_transcript_compressed_after_the_listing_is_still_read(self):
+        path = self.write(self.NAME, self.records(), self.codex)
+        listed = rs.codex_files([str(self.codex)])
+        self.pack(path)
+        with mock.patch.object(rs, "codex_files", return_value=listed):
+            self.assertEqual(self.counts(), (1, 1, 1))
+
+    def test_the_zstd_command_reads_the_same_lines(self):
+        command = shutil.which("zstd")
+        if not command:
+            self.skipTest("no zstd command")
+        path = self.write(self.NAME, self.records(), self.codex)
+        plain = list(rs.transcript_lines(str(path)))
+        packed = str(self.pack(path))
+        with mock.patch.object(rs, "zstd_reader", return_value=command):
+            self.assertEqual(list(rs.transcript_lines(packed)), plain)
+            lines = rs.transcript_lines(packed)
+            self.assertEqual(next(lines), plain[0])
+            lines.close()  # stopping early must not raise or leave the command running
+
+    def test_no_decompressor_says_how_many_were_skipped(self):
+        self.pack(self.write(self.NAME, self.records(), self.codex))
+        self.write("plain.jsonl", [codex_user("merge it", "2026-10-04T10:00:00Z")], self.codex)
+        with mock.patch.object(rs, "zstd_reader", return_value=None):
+            report = self.run_main()
+        self.assertIn("codex 1)", report)
+        self.assertIn("1 of 1 compressed Codex transcripts", report)
+        self.assertIn("no zstd", report)
+
+    def test_a_damaged_file_is_reported_and_the_rest_is_counted(self):
+        bad = self.pack(self.write(self.NAME, self.records() * 400, self.codex))
+        bad.write_bytes(bad.read_bytes()[:40])
+        self.write("plain.jsonl", [codex_user("merge it", "2026-10-04T10:00:00Z", "m2")], self.codex)
+        readers = [rs.zstd_reader()] + [c for c in [shutil.which("zstd")] if c]
+        for reader in readers:
+            with self.subTest(reader=str(reader)), mock.patch.object(rs, "zstd_reader", return_value=reader):
+                self.assertIn("1 of 1 compressed Codex transcripts", self.run_main())
+
+    def test_a_readable_run_prints_no_warning(self):
+        self.pack(self.write(self.NAME, self.records(), self.codex))
+        self.assertNotIn("NOT COUNTED", self.run_main())
+
+    def test_a_key_in_a_compressed_transcript_never_reaches_the_report(self):
+        self.pack(self.write(self.NAME, [codex_user("merge it " + FAKE_PAT, "2026-10-02T10:00:00Z")], self.codex))
+        out = self.run_main("--samples", "5")
+        self.assertIn("merge it [redacted]", out)
+        self.assertNotIn(FAKE_PAT, out)
+
+    def test_a_file_last_written_before_the_window_is_not_opened(self):
+        path = self.write(self.NAME, self.records(), self.codex)
+        os.utime(path, (0, 0))
+        with mock.patch.object(rs, "transcript_lines", side_effect=AssertionError("opened")):
+            self.scan()
+
+
+class CodexOriginTests(Base):
+    def write_from(self, source):
+        meta = {"type": "session_meta", "payload": {"id": "s1", "source": source}}
+        parent = {"type": "session_meta", "payload": {"id": "s0", "source": "vscode"}}  # a fork carries its parent's record too
+        self.write("r.jsonl", [meta, parent, codex_user("merge it", "2026-10-02T10:00:00Z", "m1")], self.codex)
+
+    def test_a_scripted_run_or_subagent_is_not_typed_by_a_person(self):
+        for source in ("exec", {"subagent": "review"}):
+            with self.subTest(source=source):
+                self.write_from(source)
+                self.assertEqual(self.scan().typed_total, 0)
+                self.assertEqual(self.scan(any_origin=True).typed["ship"]["runs"], 1)
+
+    def test_the_app_and_the_terminal_are(self):
+        for source in ("vscode", "cli"):
+            with self.subTest(source=source):
+                self.write_from(source)
+                self.assertEqual(self.scan().typed["ship"]["runs"], 1)
 
 
 class SafetyTests(Base):

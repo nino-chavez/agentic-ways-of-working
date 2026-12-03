@@ -27,7 +27,7 @@ Count two kinds of repeat, and keep them apart:
 
 | File | Job |
 |---|---|
-| [`bin/repeat-scan`](../bin/repeat-scan) | Reads a person's own agent transcripts and prints counts per family, the yearly rate, and the hours a year each saved minute is worth. Python 3.9 or later, no installs. `./install.sh` links it into `~/.local/bin`. |
+| [`bin/repeat-scan`](../bin/repeat-scan) | Reads a person's own agent transcripts and prints counts per family, the yearly rate, and the hours a year each saved minute is worth. Python 3.9 or later, no installs, with one exception: Codex compresses a transcript (`.jsonl.zst`) about a week after its last use, and reading those needs Python 3.14 or the `zstd` command. Without either, the report says how many it left out. `./install.sh` links it into `~/.local/bin`. |
 | [`tools/repeat-scan/patterns.txt`](../tools/repeat-scan/patterns.txt) | The families: one line each, a name and a regular expression. A starter set. Copy it, edit the copy, and pass it with `--patterns`. |
 | [`tools/repeat-scan/worksheet.csv`](../tools/repeat-scan/worksheet.csv) | One row per family, with the columns a decision needs. `repeat-scan --csv` fills the count columns. |
 | [`tests/test_repeat_scan.py`](../tests/test_repeat_scan.py) | The scanner's tests, on made-up transcripts. |
