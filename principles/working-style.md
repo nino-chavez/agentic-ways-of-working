@@ -74,9 +74,10 @@ When work splits across parallel sessions or subagents — any time more than on
 The agent API is stateless: every tool call replays the entire conversation. A
 token that lands in context at turn 5 of a 200-turn session is re-read ~195
 times; the same token in a 20-turn session, ~15. Measured on a real 60-day
-corpus, the average replay multiplier was **41×** — which makes session cost
-roughly quadratic in turn count, and makes session hygiene worth more than
-every payload-trimming trick combined. Derived rules:
+corpus, each token written was sent about **72 times**. Cache reads are cheap,
+so input cost about **4.7×** what sending it once would have. Tokens sent grow
+roughly with the square of the turn count, which makes session hygiene worth
+more than payload trimming. Derived rules:
 
 - **Session hygiene is the biggest lever.** `/clear` between serial tasks; end
   finished sessions instead of idling them (the prompt cache expires after ~5
