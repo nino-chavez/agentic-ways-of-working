@@ -281,6 +281,20 @@ class CompressedCodexTests(Base):
         plain = self.write(Path(self.NAME).name, self.records(), archived)
         self.assertEqual(rs.codex_files([str(self.codex), str(archived)]), [(str(archived), str(plain))])
 
+    def test_a_file_holding_only_the_first_line_never_hides_the_archived_one(self):
+        archived = self.root / "archived"
+        stub = self.write(self.NAME, self.records()[:1], self.codex)
+        full = self.write(Path(self.NAME).name, self.records(), archived)
+        for form in (Path, self.pack):
+            path = form(full)
+            for roots in ([str(self.codex), str(archived)], [str(archived), str(self.codex)]):
+                with self.subTest(path=path.name, first=Path(roots[0]).name):
+                    self.assertEqual(rs.codex_files(roots), [(str(archived), str(path))])
+        with mock.patch.object(rs, "zstd_reader", return_value=None):  # the gap must be reported, not read as an empty session
+            self.assertEqual(rs.codex_files([str(self.codex), str(archived)]), [(str(archived), str(path))])
+        path.unlink()
+        self.assertEqual(rs.codex_files([str(self.codex), str(archived)]), [(str(self.codex), str(stub))])
+
     def test_a_transcript_compressed_after_the_listing_is_still_read(self):
         path = self.write(self.NAME, self.records(), self.codex)
         listed = rs.codex_files([str(self.codex)])
