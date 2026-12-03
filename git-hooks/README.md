@@ -53,9 +53,8 @@ normalized host/owner/repo names, ignoring case. An owner wildcard also covers
 that owner's client repositories unless you deny them. Prefix a pattern with `!`
 to deny it; a matching deny always wins, and a denied folder covers everything
 under it, worktrees and submodules included. An ssh remote can use a host
-alias such as `github.com-work`, which hides the real host. So once the list denies
-anything on a named host, an ssh remote on any other host is reviewed only if an allow
-line matches that remote itself; a folder allow is not enough. A pattern starting with `/` matches the real main-checkout path as a shell glob (`*` also crosses `/`), including from a
+alias such as `github.com-work`, which hides the real host. So for
+an ssh remote, a deny covers that owner and repo on every host. A pattern starting with `/` matches the real main-checkout path as a shell glob (`*` also crosses `/`), including from a
 linked worktree. A submodule has no main checkout, so only its remotes can allow it. The list may
 be a symlink into your own dotfiles repository.
 

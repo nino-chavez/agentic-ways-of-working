@@ -127,10 +127,9 @@ try:
                     for deny, p in patterns for q in spellings(p) for place in places)
     remote_deny = any(deny and not p.startswith('/') and matches(p.lower(), r) for deny, p in patterns for r in remotes)
     # An ssh host can be an alias from ~/.ssh/config (`git@github.com-work:owner/repo`), and
-    # nothing in its spelling says so. So once a deny names a host, an ssh remote on any
-    # other host needs an allow line that matches that remote itself, not just its folder.
-    denied_hosts = {p.lower().split('/')[0] for deny, p in patterns if deny and not p.startswith('/')} - {'*'}
-    if denied_hosts and any(r.split('/')[0] not in denied_hosts and not remote_allowed(r) for r in ssh_remotes):
+    # nothing in its spelling says so. So a deny covers its owner/repo on every ssh host.
+    if any(deny and not p.startswith('/') and matches(p.lower().split('/', 1)[1], r.split('/', 1)[1])
+           for deny, p in patterns for r in ssh_remotes):
         remote_deny = True
     all_allowed = bool(remotes) and all(remote_allowed(r) for r in remotes)
     if path_deny or remote_deny or not (path_allow or all_allowed):

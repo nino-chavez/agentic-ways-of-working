@@ -212,7 +212,7 @@ if [ -e "$TMP/called" ]; then
 else
   echo "  FAIL  a relative path to an allowed repo runs"; fail=$((fail+1))
 fi
-printf '%s/*\nwork-alias/mine/*\n!github.com/client/*\n' "$TMP" > "$CLAUDE_REVIEW_ALLOW"
+printf '%s/*\n*/*/*\nwork-alias/*/*\n!github.com/client/*\n!github.com-work/other/*\n' "$TMP" > "$CLAUDE_REVIEW_ALLOW"
 for url in git@work-alias:client/app.git git@github.com-work:client/app.git ssh://git@work.github.com/client/app.git; do
   git -C "$TMP/other" remote set-url origin "$url"
   if bash "$RUNNER" --allowed "$TMP/other" 2>/dev/null; then
