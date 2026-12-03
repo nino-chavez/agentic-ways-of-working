@@ -1,5 +1,6 @@
 """install.sh and uninstall.sh, run for real against a throwaway home folder."""
 import contextlib
+import errno
 import importlib.util
 import io
 import json
@@ -171,12 +172,45 @@ class InstallTest(unittest.TestCase):
         for command in self.commands():
             self.assertTrue(Path(shlex.split(command)[1]).exists(), command)
 
-    def test_a_copy_that_dies_partway_leaves_the_original_in_place(self):
-        self.plant_theirs()
+    def load_installer(self):
         spec = importlib.util.spec_from_file_location("installer", ROOT / "tools/installer.py")
         with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.claude), "AWW_BIN_DIR": str(self.bin)}):
             installer = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(installer)
+        return installer
+
+    def test_a_backup_that_never_happened_is_made_by_the_next_run(self):
+        self.plant_theirs()
+        before = self.snapshot()
+        installer = self.load_installer()
+        with mock.patch.object(installer.Run, "set_aside", side_effect=OSError("killed")), self.assertRaises(OSError):
+            with contextlib.redirect_stdout(io.StringIO()):
+                installer.Run({}).place(ROOT / "skills/ship", self.claude / "skills/ship")
+        self.install()
+        self.uninstall()
+        self.assertEqual(self.outside_state(), before)
+
+    def test_backups_cross_disks_whole(self):
+        self.plant_theirs()
+        installer = self.load_installer()
+        real, calls = os.rename, []
+
+        def other_disk(src, dst):
+            calls.append(src)
+            if len(calls) == 1:
+                raise OSError(errno.EXDEV, "cross-device")
+            real(src, dst)
+
+        ship, target = self.claude / "skills/ship", self.home / "elsewhere-disk/ship"
+        with mock.patch.object(installer.os, "rename", other_disk):
+            installer.Run({}).set_aside(ship, target)
+        self.assertFalse(ship.exists())
+        self.assertEqual((target / "SKILL.md").read_text(), "company deploy steps")
+        self.assertEqual([p.name for p in target.parent.iterdir()], ["ship"])
+
+    def test_a_copy_that_dies_partway_leaves_the_original_in_place(self):
+        self.plant_theirs()
+        installer = self.load_installer()
         before = self.snapshot()
 
         def dies(src, dest, **_):

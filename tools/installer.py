@@ -17,6 +17,7 @@ that dies halfway can still be undone.
 """
 import argparse
 import datetime
+import errno
 import hashlib
 import json
 import os
@@ -222,9 +223,20 @@ class Run:
         return self.backups / str(path).lstrip("/")
 
     def set_aside(self, path, target):
-        if not self.dry:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(path), str(target))
+        """Move path to target so that target is only ever missing or complete."""
+        target.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.rename(path, target)
+        except OSError as exc:
+            if exc.errno != errno.EXDEV:
+                raise
+            partial = target.with_name(target.name + ".partial")  # another disk: copy, then drop the source
+            if path.is_dir() and not path.is_symlink():
+                shutil.copytree(path, partial, symlinks=True)
+            else:
+                shutil.copy2(path, partial, follow_symlinks=False)
+            os.rename(partial, target)
+            remove(path)
 
     def place(self, src, dest, shared=False):
         """Put src at dest. In a shared folder, someone else's file is never replaced."""
@@ -245,9 +257,11 @@ class Run:
         aside = None
         if occupied:
             aside = self.backup_path(dest)
-            if entry is None:
+            # No backup where the manifest says one is: that run stopped before moving it, so this is the original.
+            original = entry is None or bool(entry.get("backup") and not os.path.lexists(entry["backup"]))
+            if original:
                 new["backup"] = str(aside)
-            say(f"{dest}: {'your edited copy' if entry else 'the existing one'} moves to {aside}")
+            say(f"{dest}: {'the existing one' if original else 'your edited copy'} moves to {aside}")
         if self.dry:
             say(f"{dest}: would be {'linked' if self.link else 'copied'}")
             self.paths[str(dest)] = new

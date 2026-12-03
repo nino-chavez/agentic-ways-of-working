@@ -46,6 +46,7 @@ Instructions an agent loads when a task matches.
 
 | Name | What it does |
 |---|---|
+| `adopter-review` | Review a whole repository from the seat of a skeptical engineer who has to run it on their own work machine. Finds single-machine assumptions, data leaving through the wrong account, unbacked-up deletes, safeguards that fail silently, and claims the code does… |
 | `blast-radius` | Find what a change could break outside its own diff before it ships, and prove the one fact its safety rests on by running real code instead of writing a convincing paragraph. Use when the user says "blast radius", "what could this break", "is this safe to… |
 | `blueprint-amendment` | File a methodology amendment by guiding the operator through the canonical entry shape + applying wave 27's 4-bucket classification taxonomy + appending to the initiative's METHODOLOGY-AMENDMENTS.md in the correct (newest-first) order. Use when noticing a… |
 | `blueprint-deploy` | Deployment phase of a Blueprint initiative. Packages prototype + docs as a Vercel site. Use when ready to ship a Blueprint prototype/portal externally for stakeholder review. |
