@@ -51,7 +51,7 @@ So there's exactly one canonical doc — [`principles/working-style.md`](princip
 | **Canonical-pattern-first** | Read the vendor's approach before hand-rolling auth, payments, or webhooks. Custom shapes name their disqualifier | judgment |
 | **Calibrate rigor to stakes** | The bar comes from who depends on the work, not from where the file sits | judgment |
 | **Prose voice, no fabrication** | Human-facing prose loads the voice guide first, and never invents an interior state the author didn't have | judgment |
-| **Secret handling** | Secrets live in a manager; check for an existing entry before inventing a name. Never print another process's argv, launchd's environment, or a config file that holds live tokens into a transcript | judgment + [`process-argv-guard.py`](hooks/process-argv-guard.py) (argv, `launchctl`, the Codex config) |
+| **Secret handling** | Secrets live in a manager; check for an existing entry before inventing a name. Never print a secret, another process's argv, launchd's environment, or a config file that holds live tokens into a transcript | judgment + [`process-argv-guard.py`](hooks/process-argv-guard.py) (argv, `launchctl`, the Codex config, 1Password and Keychain reads) |
 
 The judgment rows are deliberate. A hook can see a tool call; it can't see intent, so those rules live in prose where the model applies them.
 
