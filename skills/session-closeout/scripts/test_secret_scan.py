@@ -2,6 +2,9 @@
 
 Fake credentials are assembled at runtime so no key-shaped literal lands in the
 repo (the pre-commit hook and GitGuardian would both flag one)."""
+import contextlib
+import importlib.util
+import io
 import json
 import os
 import re
@@ -12,8 +15,30 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPT = Path(__file__).resolve().parent / "secret-scan.py"
+
+try:
+    from compression import zstd as ZSTD_MODULE
+except ImportError:
+    ZSTD_MODULE = None
+ZSTD_COMMAND = shutil.which("zstd")
+
+
+def pack(path: Path, keep: bool = False) -> Path:
+    """What Codex does a week after the last write: compress beside the file, keep its time, drop the plain one."""
+    packed = path.with_name(path.name + ".zst")
+    if ZSTD_MODULE:
+        packed.write_bytes(ZSTD_MODULE.compress(path.read_bytes()))
+    else:
+        subprocess.run([ZSTD_COMMAND, "-q", "-f", "-o", str(packed), str(path)], check=True,
+                       stdin=subprocess.DEVNULL, timeout=30)
+    stamp = path.stat().st_mtime
+    os.utime(packed, (stamp, stamp))
+    if not keep:
+        path.unlink()
+    return packed
 
 
 def rand(n: int = 32) -> str:
@@ -37,7 +62,7 @@ def line(text: str) -> str:
     return json.dumps({"type": "user", "message": {"content": text}}) + "\n"
 
 
-class SecretScanTest(unittest.TestCase):
+class ScanFixture(unittest.TestCase):
     def setUp(self):
         self.home = Path(tempfile.mkdtemp())
         self.cwd = self.home / "work"
@@ -60,6 +85,8 @@ class SecretScanTest(unittest.TestCase):
         return subprocess.run([sys.executable, str(script), *args], cwd=self.cwd, env=env,
                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
 
+
+class SecretScanTest(ScanFixture):
     def test_reports_each_detector_and_never_prints_values(self):
         prefix_key = "sk-" + "ant-" + rand(40)
         assigned = rand(40)
@@ -423,6 +450,114 @@ class SecretScanTest(unittest.TestCase):
         r = self.run_scan("--session-id", "s5", script=copy)
         self.assertEqual(r.returncode, 2, r.stdout)
         self.assertIn("SECRET_SCAN_ERROR", r.stdout)
+
+
+@unittest.skipUnless(ZSTD_MODULE or ZSTD_COMMAND, "needs Python 3.14 or newer, or the zstd command")
+class PackedCodexTest(ScanFixture):
+    """Codex packs a transcript into .jsonl.zst a week after its last write. Every transcript here is made up."""
+
+    THREAD = "01a00000-0000-7000-8000-00000000c0de"
+
+    def rollout(self, *texts: str, cwd: str = "") -> Path:
+        day = self.home / ".codex" / "sessions" / "2026" / "10" / "30"
+        day.mkdir(parents=True, exist_ok=True)
+        path = day / f"rollout-2026-10-30T09-00-00-{self.THREAD}.jsonl"
+        rows = [{"type": "session_meta", "payload": {"id": self.THREAD, "cwd": cwd}}]
+        rows += [{"type": "response_item", "payload": {"type": "custom_tool_call_output", "output": t}} for t in texts]
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+        return path
+
+    def readers(self):
+        """An environment for each way to read a packed file that this machine has."""
+        if ZSTD_MODULE:
+            yield "module", {}
+        if ZSTD_COMMAND:
+            stub = self.home / "stub"  # stands in front of the real module, as if this Python had none
+            stub.mkdir(exist_ok=True)
+            (stub / "compression.py").write_text("raise ImportError('no compression module')\n")
+            yield "command", {"PYTHONPATH": str(stub)}
+
+    def in_process(self, reader, *args):
+        """main() with zstd_reader replaced, for the case where nothing on the machine reads .zst."""
+        spec = importlib.util.spec_from_file_location("secret_scan", SCRIPT)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        out = io.StringIO()
+        with mock.patch.object(module, "zstd_reader", return_value=reader), \
+                mock.patch.dict(os.environ, {"HOME": str(self.home)}), \
+                mock.patch.object(sys, "argv", ["secret-scan.py", *args]), contextlib.redirect_stdout(out):
+            return module.main(), out.getvalue()
+
+    def test_a_packed_session_is_found_by_id_and_every_rule_reads_it(self):
+        value, password = rand(40), typed_password()
+        packed = pack(self.rollout("nothing on this line", f"$ cat .env\nDEPLOY_TOKEN={value}\n", f"PW: {password}"))
+        for reader, env in self.readers():
+            with self.subTest(reader=reader):
+                r = self.run_scan("--session-id", self.THREAD, env_extra=env)
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn(f"{packed} (session id;", r.stdout)
+                self.assertRegex(r.stdout, r"assign DEPLOY_TOKEN .* line 3\b")
+                self.assertRegex(r.stdout, r"passwd PW .* line 4\b")
+                self.assertNotIn(value[-12:], r.stdout)
+                self.assertNotIn(password, r.stdout)
+
+    def test_a_clean_packed_session_is_clean(self):
+        pack(self.rollout("nothing here"))
+        for reader, env in self.readers():
+            with self.subTest(reader=reader):
+                r = self.run_scan("--session-id", self.THREAD, env_extra=env)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_a_given_path_is_scanned_in_the_form_it_has_now(self):
+        plain = self.rollout(f"DEPLOY_TOKEN={rand(40)}")
+        packed = pack(plain)
+        for given in (plain, packed):
+            with self.subTest(given=given.name):
+                r = self.run_scan("--transcript", str(given))
+                self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+                self.assertIn(f"{packed} (given;", r.stdout)
+
+    def test_both_forms_are_one_session_and_the_plain_file_wins(self):
+        plain = self.rollout("nothing here")
+        packed = pack(plain, keep=True)
+        self.rollout("nothing here", f"DEPLOY_TOKEN={rand(40)}")  # only the plain file has the resumed turn
+        os.utime(packed, (plain.stat().st_mtime + 60,) * 2)
+        r = self.run_scan("--session-id", self.THREAD)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn(f"{plain} (session id; 1 file(s))", r.stdout)
+
+    def test_the_cwd_guess_reads_a_packed_session(self):
+        packed = pack(self.rollout("nothing here", cwd=str(self.cwd.resolve())))
+        r = self.run_scan()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(packed.name, r.stdout)
+
+    def test_files_saved_beside_a_packed_session_are_scanned(self):
+        packed = pack(self.rollout("nothing here"))
+        side = packed.with_name(packed.name.removesuffix(".jsonl.zst"))
+        side.mkdir()
+        (side / "big-output.txt").write_text(f"DEPLOY_TOKEN={rand(40)}\n")
+        r = self.run_scan("--session-id", self.THREAD)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("big-output.txt line 1", r.stdout)
+
+    def test_a_packed_file_cut_short_is_an_error_not_clean(self):
+        packed = pack(self.rollout("nothing here"))
+        packed.write_bytes(packed.read_bytes()[:-6])
+        for reader, env in self.readers():
+            with self.subTest(reader=reader):
+                r = self.run_scan("--session-id", self.THREAD, env_extra=env)
+                self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+                self.assertIn("not a clean result", r.stdout)
+
+    def test_no_way_to_read_a_packed_file_is_an_error_not_clean(self):
+        pack(self.rollout("nothing here", cwd=str(Path.cwd())))
+        status, out = self.in_process(None, "--session-id", self.THREAD)
+        self.assertEqual(status, 2, out)
+        self.assertIn("no zstd", out)
+        status, out = self.in_process(None)
+        self.assertEqual(status, 2, out)
+        self.assertIn("1 packed Codex transcript(s) could not be read", out)
 
 
 if __name__ == "__main__":

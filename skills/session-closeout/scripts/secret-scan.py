@@ -23,14 +23,23 @@ Usage:
   secret-scan.py --session-id <id>     Claude or Codex session id
   secret-scan.py --transcript <path>   a specific file
   secret-scan.py                       guess the newest session for this cwd
+
+Codex packs a transcript into .jsonl.zst a week after its last write. Those are
+read too, by Python 3.14's own module or the zstd command, and a line number is
+a line of the unpacked text (`zstd -dc FILE | sed -n 'Np'`). With neither
+reader, or a packed file that does not read to its end, the scan exits 2.
 """
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 # One owner for provider prefixes: the global pre-commit hook. Resolve through
@@ -136,12 +145,81 @@ def live_values() -> list[tuple[str, str]]:
     return [(k, v) for k, v in os.environ.items() if name.match(k) and len(v) >= 16]
 
 
+class Unreadable(OSError):
+    """A packed transcript that could not be read, or not to its end. An OSError, so it ends as exit 2, never as clean."""
+
+
+def zstd_reader():
+    """What can read a .zst file here: Python's own module (3.14 and newer), the zstd command's path, or None."""
+    try:
+        from compression import zstd
+        return zstd
+    except ImportError:
+        # launchd starts a job with a PATH that has no Homebrew in it.
+        return shutil.which("zstd") or shutil.which("zstd", path="/opt/homebrew/bin:/usr/local/bin")
+
+
+def is_packed(path: Path) -> bool:
+    return path.name.endswith(".jsonl.zst")
+
+
+def plain_name(path: Path) -> Path:
+    """The name a transcript has before Codex packs it."""
+    return path.with_suffix("") if is_packed(path) else path
+
+
+def on_disk(path: Path) -> Path | None:
+    """The form of a transcript that is there now, plain first as in Codex, else None. A path noted
+    last month, or listed a minute ago, can have the other name today."""
+    plain = plain_name(path)
+    return next((p for p in (plain, plain.with_name(plain.name + ".zst")) if p.is_file()), None)
+
+
+def codex_files(root: Path, pattern: str) -> list[Path]:
+    """Codex transcripts whose plain name matches, each session once. The plain file wins when both forms exist."""
+    found = {plain_name(p): p for p in root.rglob(pattern + ".zst")}
+    found.update({p: p for p in root.rglob(pattern)})
+    return list(found.values())
+
+
+def packed_lines(path: Path):
+    """The lines of a packed transcript. Raises Unreadable when it does not read to its end."""
+    reader = zstd_reader()
+    if reader is None:
+        raise Unreadable(f"cannot read {path}: no zstd; use Python 3.14 or newer, or install the zstd command")
+    if not isinstance(reader, str):
+        try:
+            with reader.open(path, "rt", encoding="utf-8", errors="replace") as fp:
+                yield from fp
+        except (reader.ZstdError, EOFError) as exc:
+            raise Unreadable(f"cannot read {path}: {exc}") from exc
+        return
+    with tempfile.TemporaryFile() as errors:
+        proc = subprocess.Popen([reader, "-q", "-dc", "--", str(path)], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=errors, encoding="utf-8", errors="replace")
+        finished = False
+        try:
+            yield from proc.stdout
+            finished = True
+        finally:  # a caller that stops early must not leave the command running
+            proc.stdout.close()
+            if not finished:
+                proc.kill()
+            status = proc.wait()
+        if status:
+            raise Unreadable(f"cannot read {path}: zstd stopped with status {status}")
+
+
+def open_lines(path: Path):
+    return packed_lines(path) if is_packed(path) else path.open(errors="replace")
+
+
 def session_files(main: Path) -> tuple[list[Path], list[Path]]:
     """The transcript plus what Claude stores beside it: subagent transcripts and
     large tool outputs that were saved to disk with only a preview kept inline.
     Also returns folders that could not be listed; rglob would skip them silently."""
     files, unlisted = [main], []
-    side = main.with_suffix("")
+    side = plain_name(main).with_suffix("")
     if side.is_dir():
         for root, _dirs, names in os.walk(side, onerror=lambda e: unlisted.append(Path(e.filename))):
             files += sorted(Path(root) / n for n in names)
@@ -151,10 +229,11 @@ def session_files(main: Path) -> tuple[list[Path], list[Path]]:
 def resolve(session_id: str | None, transcript: str | None, cwd: Path) -> tuple[Path, str]:
     home = Path.home()
     if transcript:
-        return Path(transcript).expanduser(), "given"
+        given = Path(transcript).expanduser()
+        return on_disk(given) or given, "given"
     if session_id and not session_id.startswith("${"):
         hits = list((home / ".claude" / "projects").glob(f"*/{session_id}.jsonl"))
-        hits += list((home / ".codex" / "sessions").rglob(f"rollout-*-{session_id}.jsonl"))
+        hits += codex_files(home / ".codex" / "sessions", f"rollout-*-{session_id}.jsonl")
         if hits:
             return max(hits, key=lambda p: p.stat().st_mtime), "session id"
         raise FileNotFoundError(f"no transcript for session id {session_id}")
@@ -162,18 +241,24 @@ def resolve(session_id: str | None, transcript: str | None, cwd: Path) -> tuple[
     candidates = []
     slug = re.sub(r"[^A-Za-z0-9]", "-", str(cwd))
     candidates += list((home / ".claude" / "projects" / slug).glob("*.jsonl"))
-    for p in sorted((home / ".codex" / "sessions").rglob("rollout-*.jsonl"), key=lambda p: p.stat().st_mtime)[-50:]:
+    unread = 0
+    for p in sorted(codex_files(home / ".codex" / "sessions", "rollout-*.jsonl"), key=lambda p: p.stat().st_mtime)[-50:]:
         try:
-            with p.open() as fp:
-                meta = json.loads(fp.readline())
+            with contextlib.closing(open_lines(p)) as fp:
+                meta = json.loads(next(iter(fp), ""))
+        except Unreadable:
+            unread += 1
+            continue
         except (OSError, ValueError):
             continue
         payload = meta.get("payload") if isinstance(meta, dict) else None
         if isinstance(payload, dict) and payload.get("cwd") == str(cwd):
             candidates.append(p)
+    note = f"; {unread} packed Codex transcript(s) could not be read" if unread else ""
     if not candidates:
-        raise FileNotFoundError(f"no transcript found for cwd {cwd}; pass --session-id or --transcript")
-    return max(candidates, key=lambda p: p.stat().st_mtime), "guessed from cwd (newest); confirm it is this session"
+        raise FileNotFoundError(f"no transcript found for cwd {cwd}{note}; pass --session-id or --transcript")
+    return (max(candidates, key=lambda p: p.stat().st_mtime),
+            f"guessed from cwd (newest){note}; confirm it is this session")
 
 
 def strings(node) -> list[str]:
@@ -230,14 +315,15 @@ def scan(files: list[Path], main_file: Path) -> tuple[list[tuple[str, str, Path,
     for path in files:
         try:
             # Random bytes can spell a two-letter label, so passwd reads text files only.
-            text = not binary(path)
-            fp = path.open(errors="replace")
+            # A packed transcript is text once unpacked; its own bytes would look binary.
+            text = is_packed(path) or not binary(path)
+            fp = open_lines(path)
         except OSError:
             if path == main_file:
                 raise  # an unread transcript is an error, never clean
             skipped.append(path)
             continue
-        with fp:
+        with contextlib.closing(fp):
             for n, raw in enumerate(fp, 1):
                 line = decoded(raw)
                 for label, rx in patterns:
@@ -294,7 +380,7 @@ def main() -> int:
     order = {"live": 0, "prefix": 1, "assign": 2, "url": 3, "passwd": 4, "bearer": 5}
     print(f"SECRET_SCAN_FINDINGS: {len(findings)}. Values are never printed.")
     for kind, name, path, lines in sorted(findings, key=lambda f: (order[f[0]], f[1])):
-        where = path.name if path == main_file else str(path.relative_to(main_file.with_suffix("")))
+        where = path.name if path == main_file else str(path.relative_to(plain_name(main_file).with_suffix("")))
         shown = ",".join(map(str, lines[:5])) + (f" (+{len(lines) - 5} more)" if len(lines) > 5 else "")
         print(f"  {kind:<6} {name}  {where} line {shown}")
     if any(f[0] == "live" for f in findings):

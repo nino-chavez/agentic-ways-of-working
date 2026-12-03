@@ -30,7 +30,7 @@ Keep what should survive the task without treating the full transcript as perman
    python3 "${CLAUDE_SKILL_DIR}/scripts/secret-scan.py" --session-id "${CLAUDE_SESSION_ID}"
    ```
 
-   Codex fills in neither variable, so that command fails there. In Codex, run `scripts/secret-scan.py` from this skill's directory with `--session-id "$CODEX_THREAD_ID"`; Codex names each rollout file after that thread id. In any other harness, pass `--transcript <this session's file>`. With no arguments the script takes the newest session for the current folder. In every case, check that the `Scanned:` line names this session. The scan prints names and line numbers, never values. Do not print or quote a value to judge a finding.
+   Codex fills in neither variable, so that command fails there. In Codex, run `scripts/secret-scan.py` from this skill's directory with `--session-id "$CODEX_THREAD_ID"`; Codex names each rollout file after that thread id, and packs it into `.jsonl.zst` a week after its last write; the script reads both. In any other harness, pass `--transcript <this session's file>`. With no arguments the script takes the newest session for the current folder. In every case, check that the `Scanned:` line names this session. The scan prints names and line numbers, never values. Do not print or quote a value to judge a finding.
    - Exit 0 is clean. Exit 2 means the scan did not run, which is not clean.
    - `live` means a credential that is current in this environment was printed into the transcript. You cannot rotate it. Make rotating it the receipt's next step.
    - Any other finding: it was rotated, or it is not a credential (a test fixture, a public client key, documentation). Say which. Otherwise treat it like `live`.
