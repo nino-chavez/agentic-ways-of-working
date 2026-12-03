@@ -52,5 +52,21 @@ check "behind the secret scan, the repo's pre-commit still refuses" '! git -C "$
 rm "$L/pre-commit"
 check "the secret scan alone lets a clean commit through" 'git -C "$TMP/repo" commit -q --allow-empty -m six'
 
+# A repo hook that calls the scan itself. Each run adds a line; a loop stops at 5.
+wrapper() { printf '#!/bin/sh\necho x >> "%s/runs"\n[ "$(wc -l < "%s/runs")" -lt 5 ] || exit 1\n"%s"\n' "$TMP" "$TMP" "$1" > "$L/pre-commit"; chmod +x "$L/pre-commit"; rm -f "$TMP/runs"; }
+once() { git -C "$TMP/repo" commit -q --allow-empty -m "$1" 2>/dev/null && [ "$(wc -l < "$TMP/runs")" -eq 1 ]; }
+wrapper "$HERE/pre-commit-secret-scan"
+check "a repo hook that calls the scan runs once behind the global scan" 'once seven'
+ln -sf "$HERE/pre-commit-secret-scan" "$DEST/pre-commit"
+wrapper "$HERE/pre-commit-secret-scan"
+check "and once when both are the same file" 'once eight'
+git -C "$TMP/repo" config core.hooksPath "$L"
+wrapper "$HERE/pre-commit-secret-scan"
+check "and once with no global scan" 'once nine'
+git -C "$TMP/repo" config --unset core.hooksPath
+rm "$DEST/pre-commit"; cp "$HERE/run-local-hook" "$DEST/pre-commit"
+wrapper "$DEST/pre-commit"
+check "a repo hook that calls the pass-through back runs once" 'once ten'
+
 [ "$fails" -eq 0 ] || { echo "$fails failed"; exit 1; }
 echo "all passed"

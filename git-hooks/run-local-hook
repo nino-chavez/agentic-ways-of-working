@@ -15,4 +15,7 @@ LOCAL_HOOK="$COMMON_DIR/hooks/$NAME"
 [ -x "$LOCAL_HOOK" ] || exit 0
 # This folder may itself be the repo's hooks folder; do not call ourselves.
 [ "$LOCAL_HOOK" -ef "$0" ] && exit 0
+# Or the repo's hook may call the global one back; do not run it a second time.
+[ "${LOCAL_HOOK_RUNNING:-}" -ef "$LOCAL_HOOK" ] && exit 0
+export LOCAL_HOOK_RUNNING="$(cd "$COMMON_DIR/hooks" && pwd)/$NAME"
 exec "$LOCAL_HOOK" "$@"
