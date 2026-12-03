@@ -96,18 +96,28 @@ way through is a safe form or the redactor.
 Fail-open: unparseable payload, non-dict shapes, any exception => exit 0.
 Escape hatch:
   touch ~/.claude/cache/process-argv-guard/.guard-off
+
+Creating an override for these guards is denied as a speed bump, not a sandbox.
+It catches simple shell forms only; a person may still use the documented escape
+hatch after deciding the block is wrong.
 """
 from __future__ import annotations
 
+import datetime
+import fcntl
 import fnmatch
 import json
 import os
 import re
 import shlex
+import stat
 import sys
 from pathlib import Path
 
 OVERRIDE_FILE = Path.home() / ".claude" / "cache" / "process-argv-guard" / ".guard-off"
+FAILURE_LOG = Path.home() / ".claude" / "cache" / "guard-failures.log"
+FAILURE_LOG_MAX = 256 * 1024
+GUARD_NAME = "process-argv-guard"
 
 # Blank the value of every NAME=value. The narrower redactor first proposed
 # (--binding [A-Z_]+= and *KEY|TOKEN|SECRET=) left R2_ACCESS_KEY_ID=,
@@ -125,7 +135,7 @@ LAUNCHD_FILTER_CORE = "/=>/,/}/d"
 LAUNCHD_FILTER = f"sed '{LAUNCHD_FILTER_CORE}'"
 
 # What a leak prints; picks the filter that clears it and the message.
-ARGV, LAUNCHD, GETENV, CONFIG, SECRET = "argv", "launchd", "launchd-value", "codex-config", "secret"
+ARGV, LAUNCHD, GETENV, CONFIG, SECRET, OVERRIDE = "argv", "launchd", "launchd-value", "codex-config", "secret", "guard-override"
 Hit = tuple[str, str]  # (source, headline)
 
 MAX_DEPTH = 4
@@ -145,6 +155,9 @@ MARKS = {TO_DEV_NULL, TO_FILE, TO_SESSION}
 SHOWN = re.compile(r"/dev/(std(out|err)|tty|fd/)")
 ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 PROC_PATH = re.compile(r"^<?/proc/[^/\s]+/(cmdline|environ)$")
+GUARD_OFF_PATH = re.compile(r"(?:^|/)(?:process-argv-guard|read-guard|\.claude-sessions)/\.guard-off$")
+WRITES_ANY_PATH = {"touch", "tee"}
+WRITES_LAST_PATH = {"cp", "mv", "ln", "install"}
 
 # Wrappers whose remaining words are the real command, with the options that
 # take a separate value (so the value is not read as the command word).
@@ -1079,6 +1092,57 @@ def analyze(command: str, depth: int, scope: Scope) -> Hit | None:
     return None
 
 
+def shell_tokens(command: str) -> list[str]:
+    """Words and operators. Raises ValueError where shlex cannot read the quotes."""
+    lex = shlex.shlex(command, posix=True, punctuation_chars=OPS)
+    lex.whitespace = " \t\r"
+    lex.whitespace_split = True
+    lex.commenters = ""
+    return list(lex)
+
+
+def creates_guard_override(command: str) -> bool:
+    """Recognize a few direct writes without treating a mention as a write."""
+    command = re.sub(r"\\\r?\n", " ", command)
+    # A heredoc body is prose unless it is fed to a shell.
+    if any(heredoc_to_shell(command, m) and creates_guard_override(m.group(4)) for m in HEREDOC.finditer(command)):
+        return True
+    command = HEREDOC.sub(r"\1\3", command)
+    try:
+        tokens = shell_tokens(command)
+    except ValueError:  # usually an apostrophe in a comment, which the shell ignores
+        command = re.sub(r"(?m)(^|\s)#.*$", r"\1", command)
+        try:
+            tokens = shell_tokens(command)
+        except ValueError:
+            tokens = re.findall(r"""[;&|()<>\n]+|[^\s;&|()<>"']+""", command)
+
+    def writes(words: list[str]) -> bool:
+        words = unwrap(words)
+        paths = [bool(GUARD_OFF_PATH.search(w)) for w in words[1:]]
+        name = base(words[0]) if words else ""
+        return (name in WRITES_ANY_PATH and any(paths)) or (name in WRITES_LAST_PATH and bool(paths) and paths[-1])
+
+    words: list[str] = []
+    into = False  # the next word is where a redirection writes
+    for token in tokens:
+        if token and all(c in OPS for c in token):
+            into = ">" in token
+            if set(token) & set("<>") and words and re.fullmatch(r"\d", words[-1]):
+                words.pop()  # shlex splits `2>` into "2" and ">"
+            if not set(token) & set("<>"):
+                if writes(words):
+                    return True
+                words = []
+        elif into:
+            if GUARD_OFF_PATH.search(token):
+                return True
+            into = False
+        else:
+            words.append(token)
+    return writes(words)
+
+
 def exec_commands(code: str) -> list[str]:
     cmds = []
     for _, body in JS_CMD.findall(code):
@@ -1089,12 +1153,55 @@ def exec_commands(code: str) -> list[str]:
 
 # --- hook protocol ----------------------------------------------------------
 
+def log_failure(stage: str, exc: BaseException) -> None:
+    """Record a failed check without exposing hook input or changing its result."""
+    try:
+        tb = exc.__traceback__
+        while tb and tb.tb_next:
+            tb = tb.tb_next
+        line = tb.tb_lineno if tb else 0
+        record = "%s guard=%s stage=%s exception=%s line=%d\n" % (
+            datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            GUARD_NAME, stage, type(exc).__name__, line)
+        FAILURE_LOG.parent.mkdir(parents=True, exist_ok=True)
+        before = os.lstat(str(FAILURE_LOG)) if FAILURE_LOG.exists() else None
+        if before is not None and not stat.S_ISREG(before.st_mode):
+            return
+        flags = os.O_RDWR | os.O_APPEND | os.O_CREAT
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(str(FAILURE_LOG), flags, 0o600)
+        try:
+            after = os.fstat(fd)
+            if not stat.S_ISREG(after.st_mode) or (before is not None and before.st_ino != after.st_ino):
+                return
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            size = os.fstat(fd).st_size
+            if size + len(record) > FAILURE_LOG_MAX:
+                os.lseek(fd, max(0, size - FAILURE_LOG_MAX // 2), os.SEEK_SET)
+                kept = os.read(fd, FAILURE_LOG_MAX // 2)
+                cut = kept.find(b"\n")
+                kept = kept[cut + 1:] if cut >= 0 else kept
+                os.ftruncate(fd, 0)
+                os.lseek(fd, 0, os.SEEK_SET)
+                os.write(fd, kept)
+            os.write(fd, record.encode("ascii", "replace"))
+            os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
+    except Exception:
+        pass
+
 def read_payload() -> dict:
     try:
         payload = json.load(sys.stdin)
-    except Exception:
+    except Exception as exc:
+        log_failure("payload", exc)
         return {}
-    return payload if isinstance(payload, dict) else {}
+    if not isinstance(payload, dict):
+        log_failure("payload", TypeError("payload is not an object"))
+        return {}
+    return payload
 
 
 MESSAGES = {
@@ -1170,6 +1277,9 @@ Check it without printing it:
 See an item's fields, or one that is not secret (a hostname, a note):
   op item get <item>                            concealed fields stay concealed
   op item get <item> --format json | jq -r '.fields[].label'"""
+MESSAGES[OVERRIDE] = """\
+This command creates a guard override. The guard is a speed bump, not a sandbox,
+but an automated bypass should not be the response to a block."""
 
 
 def deny(hit: Hit) -> None:
@@ -1179,7 +1289,7 @@ def deny(hit: Hit) -> None:
         "",
         MESSAGES[source],
         "",
-        f"Override once confirmed safe: touch {OVERRIDE_FILE}",
+        "If this block is wrong, say so to the person and let them decide.",
     ]
     print(json.dumps({
         "hookSpecificOutput": {
@@ -1224,6 +1334,8 @@ def check(payload: dict) -> None:
     else:
         return
     for command in commands:
+        if creates_guard_override(command):
+            deny((OVERRIDE, "creating a guard override"))
         hit = analyze(command, 0, scope)
         if hit:
             deny(hit)
@@ -1238,8 +1350,8 @@ def main() -> None:
         check(read_payload())
     except SystemExit:
         raise
-    except Exception:
-        pass
+    except Exception as exc:
+        log_failure("check", exc)
     sys.exit(0)
 
 

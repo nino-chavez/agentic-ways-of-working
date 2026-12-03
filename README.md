@@ -16,7 +16,7 @@ Most "how I work with AI" material is advice you have to remember. The differenc
   <img src="./assets/readme/enforcement.svg" width="100%" alt="Three hooks and what each denies: anti-hesitation bounces a turn ending on a permission question and forces a status sentence; worktree-guard denies a git commit in a shared checkout while another session is live and hands back the git worktree add remedy; read-guard denies a 2400px screenshot or an unchanged-file re-read and returns a 1000px copy plus a cite-from-context reminder">
 </p>
 
-All three fail open: an uncertain hook allows the action rather than blocking your work. The two `PreToolUse` guards also take a per-scope escape hatch — a `.guard-off` file — when you need them out of the way entirely.
+All three fail open: an uncertain hook allows the action rather than blocking your work. The two guards that run before a tool call write one line to `~/.claude/cache/guard-failures.log` each time they could not finish a check, and your next session says so. They are a seatbelt for a cooperative agent, not a security boundary: you can switch either one off with a `.guard-off` file, and a determined agent could too.
 
 ## Install
 

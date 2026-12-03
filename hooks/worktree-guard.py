@@ -91,10 +91,13 @@ settings.json (the repo's install.sh does this):
 """
 from __future__ import annotations
 
+import datetime
+import fcntl
 import json
 import os
 import re
 import shlex
+import stat
 import subprocess
 import sys
 import time
@@ -103,6 +106,10 @@ from pathlib import Path
 STALE_SECONDS = 15 * 60  # a lock older than this = dead session, prune it
 LOCK_DIRNAME = ".claude-sessions"
 OVERRIDE_FILENAME = ".guard-off"
+FAILURE_LOG = Path.home() / ".claude" / "cache" / "guard-failures.log"
+FAILURE_STAMP = Path.home() / ".claude" / "cache" / "guard-failures.stamp"
+FAILURE_LOG_MAX = 256 * 1024
+GUARD_NAME = "worktree-guard"
 EDIT_TOOLS = {"Edit", "Write", "MultiEdit"}  # file-mutating tools guarded alongside Bash
 ROLE_ENV = "CLAUDE_GUARD_ROLE"  # a session may declare itself non-contending
 READONLY_ROLE = "readonly"
@@ -162,14 +169,81 @@ _IN_PROGRESS_MARKERS = [
 
 # --- payload + git helpers ---------------------------------------------------
 
+def log_failure(stage: str, exc: BaseException) -> None:
+    """Record a failed check without exposing hook input or changing its result."""
+    try:
+        # Another session ending mid-scan removes its lock. That is not a failure.
+        if stage.startswith("lock-") and isinstance(exc, FileNotFoundError):
+            return
+        tb = exc.__traceback__
+        while tb and tb.tb_next:
+            tb = tb.tb_next
+        line = tb.tb_lineno if tb else 0
+        record = "%s guard=%s stage=%s exception=%s line=%d\n" % (
+            datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            GUARD_NAME, stage, type(exc).__name__, line)
+        FAILURE_LOG.parent.mkdir(parents=True, exist_ok=True)
+        before = os.lstat(str(FAILURE_LOG)) if FAILURE_LOG.exists() else None
+        if before is not None and not stat.S_ISREG(before.st_mode):
+            return
+        flags = os.O_RDWR | os.O_APPEND | os.O_CREAT
+        if hasattr(os, "O_NOFOLLOW"):
+            flags |= os.O_NOFOLLOW
+        fd = os.open(str(FAILURE_LOG), flags, 0o600)
+        try:
+            after = os.fstat(fd)
+            if not stat.S_ISREG(after.st_mode) or (before is not None and before.st_ino != after.st_ino):
+                return
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            size = os.fstat(fd).st_size
+            if size + len(record) > FAILURE_LOG_MAX:
+                os.lseek(fd, max(0, size - FAILURE_LOG_MAX // 2), os.SEEK_SET)
+                kept = os.read(fd, FAILURE_LOG_MAX // 2)
+                cut = kept.find(b"\n")
+                kept = kept[cut + 1:] if cut >= 0 else kept
+                os.ftruncate(fd, 0)
+                os.lseek(fd, 0, os.SEEK_SET)
+                os.write(fd, kept)
+            os.write(fd, record.encode("ascii", "replace"))
+            os.fchmod(fd, 0o600)
+        finally:
+            os.close(fd)
+    except Exception:
+        pass
+
+
+def failure_notice() -> str | None:
+    """Return one SessionStart notice for log lines not covered by the stamp."""
+    try:
+        if not FAILURE_LOG.exists() or FAILURE_LOG.is_symlink():
+            return None
+        data = FAILURE_LOG.read_bytes()
+        old = int(FAILURE_STAMP.read_text(encoding="ascii")) if FAILURE_STAMP.exists() else 0
+        if old < 0 or old > len(data):
+            old = 0
+        lines = [line for line in data[old:].splitlines() if b"guard=" in line]
+        if not lines:
+            return None
+        guards = sorted({line.split(b"guard=", 1)[1].split(None, 1)[0].decode("ascii") for line in lines})
+        FAILURE_STAMP.parent.mkdir(parents=True, exist_ok=True)
+        FAILURE_STAMP.write_text(str(len(data)), encoding="ascii")
+        return "Guard checks failed open %d time(s) in %s. See %s." % (
+            len(lines), ", ".join(guards), FAILURE_LOG)
+    except Exception:
+        return None
+
 def read_payload() -> dict:
     try:
         payload = json.load(sys.stdin)
-    except Exception:
+    except Exception as exc:
+        log_failure("payload", exc)
         return {}
     # Valid JSON that isn't an object (null, [], "str", 123) parses fine and
     # then blows up on .get() — fail open on shape too, not just on syntax.
-    return payload if isinstance(payload, dict) else {}
+    if not isinstance(payload, dict):
+        log_failure("payload", TypeError("payload is not an object"))
+        return {}
+    return payload
 
 
 def _cwd(payload: dict) -> str:
@@ -195,7 +269,8 @@ def git(args: list[str], cwd: str) -> str | None:
             ["git", "-C", cwd, *args],
             capture_output=True, text=True, timeout=5,
         )
-    except Exception:
+    except Exception as exc:
+        log_failure("git", exc)
         return None
     if r.returncode != 0:
         return None
@@ -270,15 +345,16 @@ def write_lock(ld: Path, session_id: str, cwd: str, ctx: dict) -> None:
     try:
         tmp.write_text(json.dumps(payload), encoding="utf-8")
         tmp.replace(final)  # atomic; also refreshes mtime (the heartbeat)
-    except Exception:
-        pass
+    except Exception as exc:
+        log_failure("lock-write", exc)
 
 
 def prune_stale(ld: Path, keep_session: str) -> None:
     now = time.time()
     try:
         entries = list(ld.glob("*.json"))
-    except Exception:
+    except Exception as exc:
+        log_failure("lock-prune", exc)
         return
     for f in entries:
         if f.stem == keep_session:
@@ -286,8 +362,8 @@ def prune_stale(ld: Path, keep_session: str) -> None:
         try:
             if now - f.stat().st_mtime > STALE_SECONDS:
                 f.unlink()
-        except Exception:
-            pass
+        except Exception as exc:
+            log_failure("lock-prune", exc)
 
 
 def live_others(ld: Path, my_session: str) -> list[dict]:
@@ -302,7 +378,8 @@ def live_others(ld: Path, my_session: str) -> list[dict]:
     out: list[dict] = []
     try:
         entries = list(ld.glob("*.json"))
-    except Exception:
+    except Exception as exc:
+        log_failure("lock-read", exc)
         return out
     for f in entries:
         if f.stem == my_session:
@@ -314,7 +391,8 @@ def live_others(ld: Path, my_session: str) -> list[dict]:
             if data.get("role") == READONLY_ROLE:
                 continue
             out.append(data)
-        except Exception:
+        except Exception as exc:
+            log_failure("lock-read", exc)
             continue
     return out
 
@@ -322,8 +400,8 @@ def live_others(ld: Path, my_session: str) -> list[dict]:
 def remove_lock(ld: Path, session_id: str) -> None:
     try:
         (ld / f"{session_id}.json").unlink()
-    except Exception:
-        pass
+    except Exception as exc:
+        log_failure("lock-remove", exc)
 
 
 # --- shell command analysis: effective repo per git invocation ---------------
@@ -825,7 +903,6 @@ def deny_reason(others: list[dict], repo_dir: str, ld: Path, ctx: dict) -> str:
         f"  {suggest_worktree(repo_dir)}",
         "",
         "Then re-run the git command from inside the worktree (commits there are allowed).",
-        f"Override for this repo (use sparingly): touch {ld / OVERRIDE_FILENAME}",
     ]
     lines += unwind_lines(ctx, repo_dir)
     return "\n".join(lines)
@@ -850,7 +927,6 @@ def deny_reason_edit(others: list[dict], repo_dir: str, ld: Path, path: str, ctx
         f"  {suggest_worktree(repo_dir)}",
         "",
         "Then re-run from inside the worktree (edits there are allowed).",
-        f"Override for this repo (use sparingly): touch {ld / OVERRIDE_FILENAME}",
     ]
     lines += unwind_lines(ctx, repo_dir)
     return "\n".join(lines)
@@ -983,7 +1059,7 @@ def deny(reason: str) -> None:
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
             "permissionDecision": "deny",
-            "permissionDecisionReason": reason,
+            "permissionDecisionReason": reason + "\n\nIf this block is wrong, say so to the person and let them decide.",
         }
     }))
     sys.exit(0)
@@ -1001,7 +1077,7 @@ def ask(reason: str) -> None:
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
             "permissionDecision": "ask",
-            "permissionDecisionReason": reason,
+            "permissionDecisionReason": reason + "\n\nIf this block is wrong, say so to the person and let them decide.",
         }
     }))
     sys.exit(0)
@@ -1014,6 +1090,10 @@ def cmd_register(payload: dict) -> None:
     session_id = payload.get("session_id") or "unknown"
     ctx = repo_context(cwd)
     if ctx is None:
+        # Outside a repo, or git itself is failing: the notice matters most here.
+        notice = failure_notice()
+        if notice:
+            warn_session_start(notice)
         allow()
     ld = lock_dir(ctx["common_dir"])
     write_lock(ld, session_id, cwd, ctx)
@@ -1021,10 +1101,16 @@ def cmd_register(payload: dict) -> None:
     # If this session is starting in the SHARED main checkout while other live
     # sessions already occupy it, warn loudly at start (inject context) so the
     # agent creates a worktree BEFORE doing work — not after colliding.
+    contexts = []
+    notice = failure_notice()
+    if notice:
+        contexts.append(notice)
     if not ctx["is_worktree"] and not (ld / OVERRIDE_FILENAME).exists():
         main_others = [o for o in live_others(ld, session_id) if not o.get("is_worktree")]
         if main_others:
-            warn_session_start(register_warning(main_others, cwd))
+            contexts.append(register_warning(main_others, cwd))
+    if contexts:
+        warn_session_start("\n\n".join(contexts))
     allow()
 
 
@@ -1127,14 +1213,20 @@ def cmd_check(payload: dict) -> None:
 
 
 def main() -> None:
-    mode = sys.argv[1] if len(sys.argv) > 1 else "check"
-    payload = read_payload()
-    if mode == "register":
-        cmd_register(payload)
-    elif mode == "unregister":
-        cmd_unregister(payload)
-    else:
-        cmd_check(payload)
+    try:
+        mode = sys.argv[1] if len(sys.argv) > 1 else "check"
+        payload = read_payload()
+        if mode == "register":
+            cmd_register(payload)
+        elif mode == "unregister":
+            cmd_unregister(payload)
+        else:
+            cmd_check(payload)
+    except SystemExit:
+        raise
+    except Exception as exc:
+        log_failure("check", exc)
+    sys.exit(0)
 
 
 if __name__ == "__main__":
