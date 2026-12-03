@@ -235,6 +235,8 @@ ALL_ACTIONS = ("dev", "tabs", "stacks")
 # server (fleet package.json: `"dev": "vite"`).
 DEV_SERVER_LAUNCHERS = {"node", "npm", "npx", "pnpm", "yarn", "bun"}
 ORPHAN_LAUNCHERS = DEV_SERVER_LAUNCHERS | {"corepack", "env"}
+JS_RUNTIMES = {"node", "bun"}
+PACKAGE_MANAGER_SCRIPT_RE = re.compile(r"(^|/)(npm|npx|pnpm|pnpx|yarn|yarnpkg|corepack)(-cli)?(\.c?js)?$")
 SHELL_LAUNCHERS = {"sh", "bash", "zsh", "dash", "ksh", "fish"}
 PYTHON_ARGV0_RE = re.compile(r"^python(\d+(\.\d+)?)?$", re.IGNORECASE)
 
@@ -781,6 +783,10 @@ def _is_orphan_launcher(command: str) -> bool:
     if looks_like_dev_server(command):
         return True
     name = os.path.basename(tokens[0]).lstrip("-").lower()
+    if name in JS_RUNTIMES:
+        # `node supervisor.js` is somebody's process manager; `node .../npm-cli.js` is npm.
+        script = next((t for t in tokens[1:] if not t.startswith("-")), "")
+        return (name == "bun" and script in {"run", "x"}) or bool(PACKAGE_MANAGER_SCRIPT_RE.search(script))
     if name in ORPHAN_LAUNCHERS:
         return True
     if name not in SHELL_LAUNCHERS:
@@ -2096,31 +2102,19 @@ def cmd_report(cwd: str) -> None:
 
 def main() -> None:
     mode = sys.argv[1] if len(sys.argv) > 1 else "reap"
-    env_mode = os.environ.get("SESSION_REAPER_MODE")
-    report_only = (
-        env_mode == "report"
-        or (mode == "reap" and len(sys.argv) == 3 and sys.argv[2] == "--report-only")
-    )
-    if mode == "report":
-        # Never touches stdin: run by hand from a shell, not by a hook.
-        cmd_report(sys.argv[2] if len(sys.argv) > 2 else os.getcwd())
-    elif (mode == "reap-now" and env_mode in (None, "reap")
-          and (len(sys.argv) < 3 or not sys.argv[2].startswith("-"))):
-        cmd_reap({"cwd": sys.argv[2] if len(sys.argv) > 2 else os.getcwd()}, now=True)
-    elif mode == "reap" and env_mode not in (None, "reap", "report"):
-        cmd_report(os.getcwd())
-    elif mode == "reap" and (
-        len(sys.argv) in (1, 2)
-        or (len(sys.argv) == 3 and not sys.argv[2].startswith("-"))
-        or report_only
-    ):
-        cmd_reap(read_payload(), report_only=report_only)
-    elif mode == "reap":
-        # A mistyped flag is a report-only pass, never a destructive one.
-        cmd_reap(read_payload(), report_only=True)
+    path = next((a for a in sys.argv[2:] if not a.startswith("-")), os.getcwd())
+    # Acting needs every word to be understood: --report-only, a mistyped flag or
+    # any other SESSION_REAPER_MODE all mean report.
+    acting = (os.environ.get("SESSION_REAPER_MODE") in (None, "reap")
+              and not any(a.startswith("-") for a in sys.argv[2:]))
+    if mode == "reap":
+        cmd_reap(read_payload(), report_only=not acting)
+    elif mode == "reap-now" and acting:
+        cmd_reap({"cwd": path}, now=True)
     else:
-        # An unknown mode is a visible report, never a reap fallback.
-        cmd_report(os.getcwd())
+        # `report`, a reap-now that may not act, or a mode nobody defined. Run by
+        # hand from a shell, so it never touches stdin.
+        cmd_report(path)
     sys.exit(0)
 
 

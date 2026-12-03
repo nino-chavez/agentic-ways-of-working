@@ -654,6 +654,7 @@ class DevServerPlanTests(_RepoFixture):
     def test_tmux_editor_and_sshd_ancestors_keep_servers(self) -> None:
         for name, ancestor in (
             ("tmux", "tmux: server"),
+            ("node-supervisor", "node /srv/my-supervisor.js"),
             ("vscode", "/Applications/Visual Studio Code.app/Contents/MacOS/Electron"),
             ("sshd", "sshd: user@ttys001"),
         ):
@@ -673,7 +674,7 @@ class DevServerPlanTests(_RepoFixture):
         wt = self.add_worktree("launcher-leak")
         procs = {
             1: proc(0, "/sbin/launchd"),
-            20: proc(1, "npm exec vite dev"),
+            20: proc(1, "node /opt/homebrew/lib/node_modules/npm/bin/npx-cli.js vite dev"),
             21: proc(20, "/bin/zsh -lc vite dev --port 5213"),
             300: proc(21, f"node {wt}/node_modules/.bin/vite dev --port 5213"),
         }

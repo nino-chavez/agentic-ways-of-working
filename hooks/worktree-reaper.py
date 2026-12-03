@@ -765,7 +765,7 @@ def touch_stamp(cd: str) -> None:
 
 # --- core --------------------------------------------------------------------
 
-def cmd_closeout(payload: dict) -> None:
+def cmd_closeout(payload: dict, report_only: bool = False) -> None:
     """Close the current linked worktree when the session has safely finished.
 
     This is intentionally a narrow completion path rather than another reaping
@@ -842,6 +842,9 @@ def cmd_closeout(payload: dict) -> None:
         log_closeout(
             f"repo={root} branch={branch} state=merged-clean action=keep reason=primary_missing landed={how}"
         )
+        return
+    if report_only:
+        log_closeout(f"repo={root} branch={branch} state=merged-clean action=would-remove landed={how}")
         return
     # Removal is deliberately not interrupted by our deadline. A short host
     # callback must leave the checkout for later cleanup rather than start a
@@ -1247,36 +1250,21 @@ def cmd_report(payload: dict) -> None:
 
 def main() -> None:
     mode = sys.argv[1] if len(sys.argv) > 1 else "reap"
-    env_mode = os.environ.get("WORKTREE_REAPER_MODE")
-    report_only = (
-        env_mode == "report"
-        or (mode == "reap" and len(sys.argv) == 3 and sys.argv[2] == "--report-only")
-    )
-    if mode == "report":
-        # Never touches stdin: run by hand from a shell, not by a hook.
-        cmd_report({"cwd": sys.argv[2] if len(sys.argv) > 2 else os.getcwd()})
-    elif (mode == "reap-now" and env_mode in (None, "reap")
-          and (len(sys.argv) < 3 or not sys.argv[2].startswith("-"))):
-        # Hand-run like report, so it takes the repo from argv rather than a
-        # payload and never touches stdin either.
-        cmd_reap({"cwd": sys.argv[2] if len(sys.argv) > 2 else os.getcwd()}, now=True)
-    elif (mode == "closeout" and env_mode in (None, "reap")
-          and len(sys.argv) == 2):
-        cmd_closeout(read_payload(log_closeout))
-    elif mode == "reap" and env_mode not in (None, "reap", "report"):
-        cmd_report({"cwd": os.getcwd()})
-    elif mode == "reap" and (
-        len(sys.argv) in (1, 2)
-        or (len(sys.argv) == 3 and not sys.argv[2].startswith("-"))
-        or report_only
-    ):
-        cmd_reap(read_payload(log), report_only=report_only)
-    elif mode == "reap":
-        # A mistyped flag is a report-only pass, never a destructive one.
-        cmd_reap(read_payload(log), report_only=True)
+    path = next((a for a in sys.argv[2:] if not a.startswith("-")), os.getcwd())
+    # Acting needs every word to be understood: --report-only, a mistyped flag or
+    # any other WORKTREE_REAPER_MODE all mean report.
+    acting = (os.environ.get("WORKTREE_REAPER_MODE") in (None, "reap")
+              and not any(a.startswith("-") for a in sys.argv[2:]))
+    if mode == "reap":
+        cmd_reap(read_payload(log), report_only=not acting)
+    elif mode == "closeout":
+        cmd_closeout(read_payload(log_closeout), report_only=not acting)
+    elif mode == "reap-now" and acting:
+        cmd_reap({"cwd": path}, now=True)
     else:
-        # An unknown mode is a visible report, never a reap fallback.
-        cmd_report({"cwd": os.getcwd()})
+        # `report`, a reap-now that may not act, or a mode nobody defined. Run by
+        # hand from a shell, so it takes the repo from argv and never touches stdin.
+        cmd_report({"cwd": path})
 
 
 if __name__ == "__main__":

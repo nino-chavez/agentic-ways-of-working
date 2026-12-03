@@ -632,6 +632,15 @@ class ReportOnlyTests(_RepoFixture):
         self.assertTrue(target.exists())
         self.assertIn("would remove artifact=", log)
 
+    def test_closeout_in_report_mode_keeps_a_finished_worktree(self) -> None:
+        worktree = self.add_worktree("finished")
+        with mock.patch.dict(os.environ, {"WORKTREE_REAPER_MODE": "report"}):
+            self.closeout(worktree)
+        self.assertTrue(worktree.exists())
+        self.assertIn("action=would-remove", self.log.read_text(encoding="utf-8"))
+        self.closeout(worktree)
+        self.assertFalse(worktree.exists(), "the same worktree goes when it may act")
+
     def test_mistyped_reap_flag_is_report_only(self) -> None:
         self.ignore("node_modules/")
         worktree = self.add_worktree("mistyped-flag")
