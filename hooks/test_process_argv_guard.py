@@ -429,12 +429,22 @@ DENY_SECRET = [
         ".fields | tostring", ".fields[] | tojson", "to_entries", ".[]", "..", "del(.urls)",
         ".fields[] | [.[]]", ".fields[] | to_entries", ".fields[0]", ".title, .",
         ".fields[] | del(.id)", ".fields | .[0]", ".fields | first", ".fields[0:2]", ".fields[] | @json",
+        '.fields[] | {label, "value"}', '.fields[] | .label as $l | .["value"]', '{title, "fields"}',
+        '.fields[] | ."value"', '.title = "new"', ".title |= ascii_upcase", '.fields[0].label = "x"',
+        ".id as $i | .", ".title as $t | tostring", ".title | input", ".fields[0] | .value | length, keys", ".fields | length, sort, true",
+        ".fields[] | {id} + .value | length",
+        ".fields | .[]", ".title // .",
         '.fields[] | "\\(.)"', '.fields[] | select(.type=="CONCEALED")')),
     f"{ITEM_JSON} | jq -r --arg l credential '.fields[] | select(.label==$l) | .value'",
     f"{ITEM_JSON} | jq --arg l credential .",
     f"{ITEM_JSON} | jq --indent 2 .",
     f"{ITEM_JSON} | jq -f program.jq",
     f"{ITEM_JSON} | cat | jq .",
+    # shown on the way, whatever the last stage does
+    f"op read {REF} | tee /dev/stderr | wc -c",
+    f"op read {REF} >&2 | wc -c",
+    f"op read {REF} | cat >&2 | wc -c",
+    f"op read {REF} | sudo tee /dev/tty >/dev/null",
     # a write prints the item back; the second is what leaked on 2026-11-30, when
     # its error path printed the end of the text
     "op item create --category password --title x --format json 'password=x'",

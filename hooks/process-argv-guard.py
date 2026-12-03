@@ -67,8 +67,8 @@ holds no secret (PLAIN_FIELDS); item JSON through a jq program that prints names
 or lengths. `head -c 8` is denied: the start of a key is part of the key.
 
 Replayed on 2026-12-02 over 168,095 commands from transcripts since July:
-3,390 distinct ones name a secret reader and 59 of them are denied. 25 of the 59
-printed a value or the start of one. 34 were harmless: labelled jq strings, custom
+3,390 distinct ones name a secret reader and 62 of them are denied. 25 of the 62
+printed a value or the start of one. 37 were harmless: labelled jq strings, custom
 fields such as a site id, `{ ...; } > file`, and lengths counted with awk. Each
 has a form that passes. The /dev/null change denied nothing new.
 
@@ -138,7 +138,11 @@ SINGLE_QUOTED = re.compile(r"'[^']*'")
 CUT = "\ue000"
 HELD = "\ue001"  # the same, for a substitution whose output is a secret
 TO_DEV_NULL = "\0stdout-to-dev-null"  # a word no command line can hold
-TO_FILE = "\0stdout-to-file"  # counts for SECRET only, see secret_leak
+# These two count for SECRET only, see secret_leak.
+TO_FILE = "\0stdout-to-file"
+TO_SESSION = "\0stdout-to-stderr-or-terminal"
+MARKS = {TO_DEV_NULL, TO_FILE, TO_SESSION}
+SHOWN = re.compile(r"/dev/(std(out|err)|tty|fd/)")
 ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 PROC_PATH = re.compile(r"^<?/proc/[^/\s]+/(cmdline|environ)$")
 
@@ -278,8 +282,8 @@ def cut_substitutions(s: str, heredoc: bool = False) -> tuple[str, list[str]]:
 def pipelines(command: str) -> list[list[list[str]]]:
     """Pipelines -> stages -> words. Redirection operators and their targets are
     dropped, except that an input redirection target stays as a `<path` word so
-    a /proc read through `<` is still seen, and a stage whose stdout ends up at
-    /dev/null or in a file carries TO_DEV_NULL or TO_FILE."""
+    a /proc read through `<` is still seen, and a stage whose stdout is redirected
+    carries the mark for where it goes."""
     lex = shlex.shlex(command, posix=True, punctuation_chars=OPS)
     lex.whitespace = " \t\r"
     lex.whitespace_split = True
@@ -311,8 +315,9 @@ def pipelines(command: str) -> list[list[list[str]]]:
                     cur = [w for w in cur if w not in (TO_DEV_NULL, TO_FILE)]
                     if target == "/dev/null":
                         cur.append(TO_DEV_NULL)
-                    elif not (re.match(r"/dev/(std(out|err)|tty|fd/)", target) or CUT in target
-                              or (t.endswith("&") and re.fullmatch(r"\d+|-", target))):
+                    elif SHOWN.match(target) or (t.endswith("&") and re.fullmatch(r"[02-9]", target)):
+                        cur.append(TO_SESSION)
+                    elif CUT not in target and not (t.endswith("&") and target in ("1", "-")):
                         cur.append(TO_FILE)
             i += 2
             continue
@@ -757,6 +762,7 @@ KEYCHAIN_VALUE_OPTS = set("acCdDGjlprst")
 # one is the commonest use of a bare `op read`.
 PLAIN_FIELDS = {"notesPlain", "username", "type", "filename", "valid from", "validFrom", "expires", "hostname"}
 PLAIN = "\ue002"  # in a jq program, a select(...) that keeps plain fields only
+KEPT = "\ue003"  # any other select(...)
 PLAIN_TEST = r"\s*\.(?:label|id)\s*==\s*\"([^\"]*)\"\s*"
 # Which kind of text it is: one value; a 1Password item as JSON; the item a write
 # prints back, of which a caller needs the id at most; or a password on stderr,
@@ -876,12 +882,29 @@ def jq_without_text(program: str) -> str:
     return "".join(out)
 
 
-# Where a jq expression begins, its input may still be the whole item or a whole
-# field, so it has to pick something out of it: `.name`, an object, a list.
-JQ_BEGINS = re.compile(r"(?:^|[(\[,:+]|//|\b(?:then|else)\b)\s*(?=\S)")
-JQ_PICKS = re.compile(r"\.[A-Za-z_]|[\[({)\]}$0-9]|(?:if|length|keys|null|true|false|empty)\b|[A-Za-z_]\w*\s*[,}:]")
+# A jq program is judged by a small vocabulary, because the ways to print a whole
+# item have no end (`del(.id)`, `.title = "x"`, `.id as $i | .`, `to_entries`). Any
+# other word, operator or variable counts as printing values. Checked 2026-12-02
+# by running jq on a made-up item: of two million generated programs, none of the
+# 84,000 this allowed printed the value.
+JQ_WORDS = {
+    "id", "title", "label", "type", "name", "href", "section", "category", "version", "created_at",
+    "updated_at", "purpose", "vault", "urls", "state", "tags", "files", "size", "fields", "notesPlain",
+    "length", "join", "map", "keys", "sort", "unique", "null", "empty", "true", "false"}
+JQ_SYMBOLS = re.compile(r"[\w\s.,:|?+/()\[\]{}]*")
+JQ_OUTPUT_KEY = re.compile(r"[A-Za-z_]\w*\s*:")
+# Where an expression begins, its input may still be the whole item or a whole
+# field, so it has to pick something out of it.
+JQ_BEGINS = re.compile(r"(?:^|[(\[,:+]|//)\s*(?=\S)")
+JQ_PICKS = re.compile(r"\.[A-Za-z_]|[\[({)\]}0-9]|(?:length|keys|null|true|false|empty)\b"
+                      r"|(?!(?:sort|unique|map|join)\b)[A-Za-z_]\w*\s*[,}:]")  # an object's key
 JQ_FIELDS = re.compile(r"\.fields\b(?:\[[^\]]*\])?\??|\bfields(?=\s*[,}])")
-JQ_FIELDS_PICKED = re.compile(r"\s*\|?\s*(?:\[|\(|map\()*\s*(?:\.[A-Za-z_]|[{0]|if\b|length\b)")
+JQ_FIELDS_PICKED = re.compile(r"\s*\|?\s*(?:\[|\(|map\()*\s*(?:\.[A-Za-z_]|[{0]|length\b)")
+
+# Exact, because jq quotes the value in the error when something else takes it:
+# `.value | length, keys` and `{a} + .value | length`.
+JQ_VALUE_LENGTH = re.compile(
+    r"(^|[(\[|:,])\s*(?:\(\s*\.value\s*//\s*0\s*\)|\.value(?:\s*//\s*0)?)\s*\|\s*length\b(?=\s*(?:[)}\]|]|$))")
 
 
 def jq_prints_values(args: list[str]) -> bool:
@@ -894,21 +917,25 @@ def jq_prints_values(args: list[str]) -> bool:
             test = program[start.end():end - 1]
             plain = (re.fullmatch(f"{PLAIN_TEST}(?:or{PLAIN_TEST})*", test)
                      and set(re.findall(PLAIN_TEST, test)) <= PLAIN_FIELDS)
-            program = program[:start.start()] + (PLAIN if plain else ".") + program[end:]
+            program = program[:start.start()] + (PLAIN if plain else KEPT) + program[end:]
+        if re.search(r'"(value|fields)"', program):  # a string can be a key: {"value"}
+            return True
         program = jq_without_text(program)
     except ValueError:
         return True
-    program = re.sub(PLAIN + r"\s*\|\s*\.value\b", "0", program).replace(PLAIN, ".")
-    program = re.sub(r"\.value\s*(//\s*0)?\s*\)?\s*\|\s*length\b", "0", program)
-    program = re.sub(r"\bmap\(\s*\.\s*\)", ".", program)
-    program = re.sub(r"\|\s*\.\s*(?=$|[|,)}\]])", "", program)  # a select(...) step
-    return (re.search(r"\bvalue\b|\.\.|\.\s*(?:$|[|,)}\]])", program) is not None
-            or any(not JQ_PICKS.match(program, m.end()) for m in JQ_BEGINS.finditer(program))
-            or any(not JQ_FIELDS_PICKED.match(program, m.end()) for m in JQ_FIELDS.finditer(program)))
+    program = re.sub(PLAIN + r"\s*\|\s*\.value\b", "0", program).replace(PLAIN, KEPT)
+    program = JQ_VALUE_LENGTH.sub(r"\1 0", program)
+    program = re.sub(rf"\bmap\(\s*{KEPT}\s*\)", KEPT, program)
+    program = re.sub(rf"\|\s*{KEPT}", "", program).replace(KEPT, ".")
+    words = set(re.findall(r"[A-Za-z_]\w*", JQ_OUTPUT_KEY.sub(":", program)))
+    return not (words <= JQ_WORDS and JQ_SYMBOLS.fullmatch(program)
+                and not re.search(r"\.\.|\.\s*(?:$|[|,)}\]])", program)
+                and all(JQ_PICKS.match(program, m.end()) for m in JQ_BEGINS.finditer(program))
+                and all(JQ_FIELDS_PICKED.match(program, m.end()) for m in JQ_FIELDS.finditer(program)))
 
 
 def passes_on(words: list[str], kind: str) -> bool:
-    words = [w for w in unwrap(words) if w not in (TO_DEV_NULL, TO_FILE)]
+    words = [w for w in unwrap(words) if w not in MARKS]
     if not words:
         return True  # a bare xargs echoes
     name = base(words[0])
@@ -919,8 +946,19 @@ def passes_on(words: list[str], kind: str) -> bool:
     return name in PASSES_ON or (kind == WRITTEN and name != "wc")
 
 
+def reaches_session(stages: list[list[str]], kind: str) -> bool:
+    """Whether the secret that the first stage prints is shown: by the last stage,
+    or on the way by `>&2` or `tee /dev/stderr`, which a later `wc` does not undo."""
+    for i, words in enumerate(stages):
+        if i and not passes_on(words, kind):
+            return False
+        if TO_SESSION in words or (i and "tee" in map(base, words) and any(map(SHOWN.match, words))):
+            return True
+    return not {TO_DEV_NULL, TO_FILE} & set(stages[-1])
+
+
 def secret_stage(words: list[str], depth: int) -> tuple[str, str] | None:
-    words = [w for w in unwrap(words) if w not in (TO_DEV_NULL, TO_FILE)]
+    words = [w for w in unwrap(words) if w not in MARKS]
     if not words:
         return None
     name, args = base(words[0]), words[1:]
@@ -971,9 +1009,7 @@ def secret_leak(command: str, depth: int = 0) -> tuple[str, str] | None:
     for stages in parse(flat):
         for k, words in enumerate(stages):
             hit = secret_stage(words, depth)
-            if hit and (hit[1] == ON_STDERR or (
-                    all(passes_on(later, hit[1]) for later in stages[k + 1:])
-                    and not {TO_DEV_NULL, TO_FILE} & set(stages[-1]))):
+            if hit and (hit[1] == ON_STDERR or reaches_session(stages[k:], hit[1])):
                 found.append(hit)
     return next((hit for hit in found if hit), None)
 
@@ -1023,7 +1059,7 @@ def analyze(command: str, depth: int, scope: Scope) -> Hit | None:
     flat, cut = substitutions(command)
     inners += cut
     for stages in parse(flat):
-        stages = [[w for w in words if w != TO_FILE] for words in stages]
+        stages = [[w for w in words if w not in (TO_FILE, TO_SESSION)] for words in stages]
         for k, words in enumerate(stages):
             hit = stage_leak(words, depth, scope, piped=k > 0)
             # Only on the last stage: zsh runs these commands, and there
