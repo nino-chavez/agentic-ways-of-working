@@ -200,10 +200,16 @@ def register(settings, name, reap):
 
 # --- placing and retiring files -----------------------------------------------
 
+def before_the_manifest(settings):
+    """What an install from before there was a manifest left switched on."""
+    return {"paths": {}, "hooks": [n for n in (*HOOKS, STATUSLINE) if registered(settings, n)],
+            "reap": any("--report-only" not in c for n in REAPERS for c in registered(settings, n))}
+
+
 class Run:
-    def __init__(self, link=False, dry=False):
+    def __init__(self, settings, link=False, dry=False):
         self.link, self.dry = link, dry
-        self.manifest = read_json(MANIFEST, {"paths": {}, "hooks": [], "reap": False})
+        self.manifest = read_json(MANIFEST, before_the_manifest(settings))
         self.paths = self.manifest["paths"]
         stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
         self.backups = STATE / "backups" / f"{stamp}-{os.getpid()}"
@@ -234,28 +240,36 @@ class Run:
         if occupied and shared and entry is None:
             say(f"SKIP {dest}: it exists and is not from here")
             return
+        # Copy beside the destination first: a copy that dies halfway then changes nothing.
+        staged = dest.with_name(f".{dest.name}.installing-{os.getpid()}")
         aside = None
         if occupied:
             aside = self.backup_path(dest)
             if entry is None:
                 new["backup"] = str(aside)
             say(f"{dest}: {'your edited copy' if entry else 'the existing one'} moves to {aside}")
-        self.paths[str(dest)] = new
-        self.save()
         if self.dry:
             say(f"{dest}: would be {'linked' if self.link else 'copied'}")
+            self.paths[str(dest)] = new
             return
         dest.parent.mkdir(parents=True, exist_ok=True)
-        if aside:
-            self.set_aside(dest, aside)
-        elif ours:
-            remove(dest)
-        if self.link:
-            dest.symlink_to(src)
-        elif src.is_dir():
-            shutil.copytree(src, dest, symlinks=True, ignore=shutil.ignore_patterns(*JUNK))
-        else:
-            shutil.copy2(src, dest)
+        try:
+            if self.link:
+                staged.symlink_to(src)
+            elif src.is_dir():
+                shutil.copytree(src, staged, symlinks=True, ignore=shutil.ignore_patterns(*JUNK))
+            else:
+                shutil.copy2(src, staged)
+            self.paths[str(dest)] = new
+            self.save()
+            if aside:
+                self.set_aside(dest, aside)
+            elif ours:
+                remove(dest)
+            os.rename(staged, dest)
+        finally:
+            if os.path.lexists(staged):
+                remove(staged)
 
     def retire(self, dest):
         """Remove one path we placed and put back what it replaced."""
@@ -292,12 +306,11 @@ class Run:
 
 # --- commands -----------------------------------------------------------------
 
-def choose_hooks(text, run, settings):
+def choose_hooks(text, run):
     """The hooks to have after this run. No --hooks means keep what is there."""
     known = [*HOOKS, STATUSLINE]
     if text is None:
-        # Installs from before the manifest registered hooks without recording them.
-        return [n for n in known if n in run.manifest["hooks"] or (not MANIFEST.exists() and registered(settings, n))]
+        return [n for n in known if n in run.manifest["hooks"]]
     if text == "none":
         return []
     names = known if text == "all" else [n.strip() for n in text.split(",") if n.strip()]
@@ -309,12 +322,9 @@ def choose_hooks(text, run, settings):
 
 def install(args):
     settings = load_settings()
-    run = Run(link=args.link, dry=args.dry_run)
-    hooks = choose_hooks(args.hooks, run, settings)
-    reap = args.reap
-    if args.hooks is None and not reap:
-        reap = run.manifest["reap"] or (not MANIFEST.exists() and any(
-            "--report-only" not in c for n in REAPERS for c in registered(settings, n)))
+    run = Run(settings, link=args.link, dry=args.dry_run)
+    hooks = choose_hooks(args.hooks, run)
+    reap = args.reap or (args.hooks is None and run.manifest["reap"])
     had = [n for n in run.manifest["hooks"] if n not in hooks]
 
     plan = [(d, CLAUDE / "skills" / d.name, False) for d in sorted((REPO / "skills").iterdir()) if d.is_dir()]
@@ -360,7 +370,7 @@ def uninstall(args):
         fail(f"nothing to undo: {MANIFEST} does not exist. If you installed before there was a manifest, "
              "run ./install.sh once so it takes over those files, then run this again.")
     settings = load_settings()
-    run = Run(dry=args.dry_run)
+    run = Run(settings, dry=args.dry_run)
     after = json.loads(json.dumps(settings))
     for name in run.manifest["hooks"]:
         unregister(after, name)

@@ -1,4 +1,7 @@
 """install.sh and uninstall.sh, run for real against a throwaway home folder."""
+import contextlib
+import importlib.util
+import io
 import json
 import os
 import shlex
@@ -7,6 +10,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -137,6 +141,53 @@ class InstallTest(unittest.TestCase):
         self.uninstall()
         self.assertEqual(self.commands(), [])
         self.assertEqual(self.outside_state(), {".claude/settings.json": b"{}\n"})
+
+    def old_install(self, *names):
+        """Hooks an install from before the manifest left registered."""
+        hooks = self.claude / "hooks"
+        hooks.mkdir(exist_ok=True)
+        entries = []
+        for name in names:
+            (hooks / f"{name}.py").symlink_to(ROOT / f"hooks/{name}.py")
+            args = " reap" if "reaper" in name else ""
+            entries.append({"type": "command", "command": f"python3 {shlex.quote(str(hooks / name))}.py{args}".replace("'.py", ".py'")})
+        self.settings.write_text(json.dumps({"hooks": {"SessionEnd": [{"matcher": "", "hooks": entries}]}}))
+
+    def test_naming_hooks_turns_off_the_ones_an_old_install_left_on(self):
+        self.old_install("session-reaper", "campsite")
+        self.install("--hooks", "none")
+        self.assertEqual(self.commands(), [])
+
+    def test_an_interrupted_takeover_still_knows_the_old_hooks(self):
+        self.old_install("session-reaper", "campsite")
+        repo = Path(self.tmp.name) / "repo"
+        shutil.copytree(ROOT, repo, ignore=shutil.ignore_patterns(".git", ".worktrees", "__pycache__", "assets"))
+        broken = repo / "hooks/session-reaper.py"
+        broken.chmod(0)
+        self.install(code=1, root=repo)
+        broken.chmod(0o755)
+        self.install(root=repo)
+        self.assertEqual(len(self.commands()), 2)
+        for command in self.commands():
+            self.assertTrue(Path(shlex.split(command)[1]).exists(), command)
+
+    def test_a_copy_that_dies_partway_leaves_the_original_in_place(self):
+        self.plant_theirs()
+        spec = importlib.util.spec_from_file_location("installer", ROOT / "tools/installer.py")
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.claude), "AWW_BIN_DIR": str(self.bin)}):
+            installer = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(installer)
+        before = self.snapshot()
+
+        def dies(src, dest, **_):
+            dest.mkdir()
+            (dest / "SKILL.md").write_text("half")
+            raise OSError("disk full")
+
+        with mock.patch.object(installer.shutil, "copytree", dies), self.assertRaises(OSError):
+            with contextlib.redirect_stdout(io.StringIO()):
+                installer.Run({}).place(ROOT / "skills/ship", self.claude / "skills/ship")
+        self.assertEqual(self.snapshot(), before)
 
     def test_bad_input_changes_nothing(self):
         for text in ("not json", "[]", '{"hooks": []}', '{"hooks": {"Stop": {}}}'):

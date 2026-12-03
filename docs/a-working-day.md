@@ -244,7 +244,7 @@ This page comes from that list. Every outside voice above is a row in it.
 
 ## What you can take today
 
-- **The guards, the brief and the receipt.** `./install.sh` links them in and
+- **The guards, the brief and the receipt.** `./install.sh --hooks all` installs them and
   tells you how to point your tool at the rules. See
   [Install](../README.md#install).
 - **The review with its one-line verdict.** [`git-hooks/`](../git-hooks/) has
