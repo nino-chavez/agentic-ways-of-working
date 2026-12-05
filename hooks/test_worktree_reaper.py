@@ -516,7 +516,13 @@ class SubmoduleWorktreeTests(_RepoFixture):
 
         self.assertIn("worktrees to remove (landed+clean+idle) (0):", out)
         self.assertIn("worktrees held", out)
-        self.assertIn("with-sub", out.split("worktrees held", 1)[1])
+        held = out.split("worktrees held", 1)[1]
+        self.assertIn("with-sub", held)
+        # The route it prints names both checks, and names them before --force.
+        status = held.index("git status --porcelain --ignore-submodules=none")
+        local = held.index("git submodule foreach --quiet --recursive "
+                           "'git rev-list -n 1 --all --reflog --not --remotes'")
+        self.assertLess(max(status, local), held.index("git worktree remove --force <path>"))
 
     def test_reap_now_keeps_it_and_logs_the_hold(self) -> None:
         worktree = self.landed_worktree(populate=True)

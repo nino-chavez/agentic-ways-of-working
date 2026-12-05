@@ -1243,8 +1243,12 @@ def cmd_report(payload: dict) -> None:
         print(f"worktrees held: landed+clean+idle, but git refuses removal ({len(held)}):")
         for path, branch in held:
             print(f"  {os.path.basename(path)}  [{branch}]  populated submodule")
-        print("  To remove one: confirm its submodules hold no local-only commits,")
-        print("  then `git worktree remove --force <path>`.")
+        print("  To remove one, both of these must print nothing, run in the worktree:")
+        print("    git status --porcelain --ignore-submodules=none")
+        print("    git submodule foreach --quiet --recursive "
+              "'git rev-list -n 1 --all --reflog --not --remotes'")
+        print("  The second lists a submodule commit that no remote has; --force deletes")
+        print("  each submodule's repository. Then: git worktree remove --force <path>")
     sys.exit(0)
 
 

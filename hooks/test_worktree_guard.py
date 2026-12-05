@@ -171,6 +171,32 @@ class SubmoduleDeinitTests(_TwoSessionRepo):
             self.assertIn(f"worktree remove --force {self.worktree.resolve()}", reason)
             self.assertIn(f"git -C {self.root.resolve()} submodule init", reason)
 
+    def route(self) -> list[str]:
+        """The commands the deny message prints, in order, without their comments."""
+        _, reason = self.bash("A", self.worktree, "git submodule deinit --all")
+        return [line.split("  #", 1)[0].strip() for line in reason.splitlines()
+                if line.startswith("  git -C ")]
+
+    def test_the_printed_route_checks_submodules_before_it_forces(self) -> None:
+        # --force deletes each submodule's repository, and a clean status does
+        # not show a submodule commit that no remote has.
+        wt = self.worktree.resolve()
+        route = self.route()
+        force = route.index(f"git -C {self.root.resolve()} worktree remove --force {wt}")
+        for check in (
+            f"git -C {wt} status --porcelain --ignore-submodules=none",
+            f"git -C {wt} submodule foreach --quiet --recursive "
+            "'git rev-list -n 1 --all --reflog --not --remotes'",
+        ):
+            self.assertIn(check, route)
+            self.assertLess(route.index(check), force, check)
+
+    def test_the_guard_allows_every_command_of_its_own_route(self) -> None:
+        route = self.route()
+        self.assertGreaterEqual(len(route), 5, route)
+        for command in route:
+            self.assertEqual(self.bash("A", self.worktree, command)[0], "allow", command)
+
     def test_deinit_in_the_main_checkout_is_allowed(self) -> None:
         self.assertEqual(self.bash("A", self.root, "git submodule deinit --all")[0], "allow")
 
@@ -206,6 +232,9 @@ class UnresolvedDeinitTargetTests(_TwoSessionRepo):
         self.assertIn("`$W`", reason)
         self.assertIn("literal absolute path", reason)
         self.assertIn("worktree remove --force <worktree>", reason)
+        self.assertIn("git -C <worktree> status --porcelain --ignore-submodules=none", reason)
+        self.assertIn("git -C <worktree> submodule foreach --quiet --recursive "
+                      "'git rev-list -n 1 --all --reflog --not --remotes'", reason)
 
     def test_every_expansion_form_is_denied(self) -> None:
         for command in (
