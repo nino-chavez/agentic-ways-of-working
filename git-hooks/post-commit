@@ -140,10 +140,10 @@ fi
 
 # ---- Launch (single-flight, detached) -------------------------------------
 
-LOCK="$GIT_DIR/claude-review.lock"
-# Steal a stale lock (>30 min) left by a crashed run.
-[ -d "$LOCK" ] && find "$LOCK" -maxdepth 0 -mmin +30 -exec rmdir {} \; 2>/dev/null
-if ! mkdir "$LOCK" 2>/dev/null; then
+# The runner owns the one-review-at-a-time rule as well: it takes the lock, or
+# takes over one whose run is over, and a run started by hand obeys the same
+# lock. The hook never waits; a commit that lands mid-review is skipped.
+if ! LOCK="$("$HOOK_DIR/claude-review-run.sh" --lock "$REPO")"; then
   echo "claude-review: a review is already running in this repo — skipping"
   exit 0
 fi

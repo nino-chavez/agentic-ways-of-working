@@ -7,9 +7,28 @@
 # Args: <repo-toplevel> <commit-sha> [lock-dir]
 #   The sha may be short or any commit-ish; it is resolved to the full sha
 #   first. One that names no commit exits 1 and leaves last-review.md alone.
+#   lock-dir is for the post-commit hook: the lock it took with --lock for the
+#   run it starts in the background.
+#
+# One review per checkout at a time. <git-dir>/claude-review.lock is a
+# directory; whoever creates it holds the lock, and its `owner` file names the
+# holder as "<pid> <sha>". A run started by hand takes the lock itself. When a
+# review is already running there it waits for that one to finish, and if that
+# review was of the same commit and ended PASS or CHANGES it reports that
+# verdict and does not review again. A lock is taken over once the process it
+# names has exited, or once it is over 30 minutes old (a hung run, or one that
+# stopped before it named itself).
+#   --lock <repo>   one try, no waiting: print the lock dir and exit 0, or
+#                   exit 1 while a review is running there
+#
+# Each run writes its own work files (last-review.md.<pid>.tmp*) and renames
+# the finished review into place. So last-review.md is always one whole review:
+# the previous one until this one is finished, never two runs' text mixed.
 #
 # Env:
 #   CLAUDE_REVIEW_DRY=1        skip the claude call (wiring test, no quota spend)
+#   CLAUDE_REVIEW_POLL         seconds a waiting run sleeps between looks at the
+#                              lock (default 2)
 #   CLAUDE_REVIEW_HINTS_DIR    folder of hint commands (default
 #                              ${XDG_CONFIG_HOME:-~/.config}/claude-review/hints.d)
 #   CLAUDE_REVIEW_HINT_TIMEOUT seconds each hint command may run (default 60)
@@ -163,12 +182,81 @@ if [ "${1:-}" = --allowed ]; then
   exit 1
 fi
 
+# ---- One review per checkout at a time --------------------------------------
+# The rule is described at the top of this file. It lives here, not in the
+# hook, so a run started by hand and a run the hook started obey the same one.
+
+pid_gone() {                    # pid; 0 only when no such process exists
+  case "${1:-}" in ''|*[!0-9]*) return 1 ;; esac
+  # Only "No such process" counts. A process this user may not signal, or a
+  # shell that may signal nothing, must read as still running: taking a live
+  # review's lock is the failure this section prevents.
+  case "$( (LC_ALL=C; export LC_ALL; kill -0 "$1") 2>&1 )" in
+    *"No such process"*) return 0 ;;
+  esac
+  return 1
+}
+
+lock_holder() {                 # lock-dir; sets HOLDER_PID and HOLDER_SHA, "" when nobody is named
+  HOLDER_PID="" HOLDER_SHA=""
+  { read -r HOLDER_PID HOLDER_SHA < "$1/owner"; } 2>/dev/null
+  return 0
+}
+
+lock_stale() {                  # lock-dir; 0 when the run that held it is over
+  lock_holder "$1"
+  pid_gone "$HOLDER_PID" && return 0
+  [ -n "$(find "$1" -maxdepth 0 -mmin +30 2>/dev/null)" ]
+}
+
+lock_take() {                   # lock-dir; one try, 0 when the caller now holds it
+  mkdir "$1" 2>/dev/null && return 0
+  lock_stale "$1" || return 1
+  # Take over a lock whose run is over. The rename is the claim: of two runs
+  # that both saw it stale, only one can move it aside. The other could still
+  # move a lock that was taken a moment ago. Both reviews would then run, which
+  # wastes one; each writes its own files and frees only a lock it still owns.
+  mv "$1" "$1.$$" 2>/dev/null || return 1
+  rm -f "$1.$$/owner"
+  rmdir "$1.$$" 2>/dev/null
+  mkdir "$1" 2>/dev/null
+}
+
+lock_name() {                   # lock-dir, sha; say who holds it
+  printf '%s %s\n' "$$" "$2" 2>/dev/null > "$1/owner"
+  return 0
+}
+
+lock_free() {                   # lock-dir; only a lock this process still owns
+  lock_holder "$1"
+  [ "$HOLDER_PID" = "$$" ] || return 0
+  rm -f "$1/owner"
+  rmdir "$1" 2>/dev/null
+  return 0
+}
+
+if [ "${1:-}" = --lock ]; then
+  cd "${2:?repo required}" 2>/dev/null || exit 1
+  LOCK="$(git rev-parse --absolute-git-dir 2>/dev/null)/claude-review.lock" || exit 1
+  lock_take "$LOCK" || exit 1
+  # Nobody is named yet: this process ends here. The run the hook starts next
+  # names itself, and until then the lock counts as held because it is new.
+  printf '%s\n' "$LOCK"
+  exit 0
+fi
+
 REPO="${1:?repo required}"
 SHA="${2:?sha required}"
-LOCK="${3:-}"
+LOCK="${3:-}"                   # a lock the hook already took for this run
+WORK=""                         # this run's work files, once it holds the lock
 
-cleanup() { [ -n "$LOCK" ] && rmdir "$LOCK" 2>/dev/null; return 0; }
+cleanup() {
+  [ -n "$WORK" ] && rm -f "$WORK" "$WORK.body" "$WORK.err"
+  [ -n "$LOCK" ] && lock_free "$LOCK"
+  return 0
+}
 trap cleanup EXIT
+[ -n "$LOCK" ] && lock_name "$LOCK" "$SHA"
 
 cd "$REPO" || exit 1
 # Judge and review the same folder: a relative path would resolve again from here.
@@ -198,10 +286,69 @@ unset ANTHROPIC_API_KEY
 export CLAUDE_GUARD_ROLE=readonly
 
 GIT_DIR="$(git rev-parse --git-dir)"
-OUT="$GIT_DIR/last-review.md"
-BODY="$OUT.body"          # the reviewer's raw reply; merged into $OUT below
+FINAL="$GIT_DIR/last-review.md"
 SHORT="${SHA:0:7}"
 SUBJECT="$(git log -1 --format='%s' "$SHA")"
+
+if [ -n "$LOCK" ]; then
+  lock_name "$LOCK" "$SHA"      # again, now with the full sha
+else
+  # Started by hand: take the lock, waiting out a review that is running here.
+  WANT="$GIT_DIR/claude-review.lock"
+  verdict_on_file() { grep -m1 -E "^VERDICT: (PASS|CHANGES) ${SHA}\$" "$FINAL" 2>/dev/null; }
+  HAD="$(verdict_on_file)"      # this commit's verdict, if it had one before any wait
+  SAME=""                       # the review we waited for was of this commit
+  SAID=""
+  MISSES=0
+  until lock_take "$WANT"; do
+    if [ ! -d "$WANT" ]; then
+      # No lock, yet none could be made. Once is a lock freed between the two
+      # looks; three times running is a git dir this user cannot write to.
+      MISSES=$((MISSES + 1))
+      [ "$MISSES" -lt 3 ] && continue
+      echo "claude-review-run: cannot create $WANT" >&2
+      exit 1
+    fi
+    MISSES=0
+    lock_holder "$WANT"
+    [ "$HOLDER_SHA" = "$SHA" ] && SAME=1
+    if [ -z "$SAID" ]; then
+      echo "claude-review-run: a review ${HOLDER_SHA:+of ${HOLDER_SHA:0:7} }is already running in ${REPO}${HOLDER_PID:+ (pid $HOLDER_PID)}; waiting for it to finish" >&2
+      SAID=1
+    fi
+    sleep "${CLAUDE_REVIEW_POLL:-2}" 2>/dev/null || sleep 2
+  done
+  LOCK="$WANT"
+  lock_name "$LOCK" "$SHA"
+  # The run we waited for reviewed this commit: either its lock said so, or a
+  # verdict for this commit appeared during the wait (the hook's run names its
+  # lock a moment after the hook makes it). Report that verdict; a second
+  # review of the same commit is the waste this lock is here to stop. A commit
+  # that already had a verdict is reviewed again when the wait was for another
+  # commit, because running this by hand for it was a request to do so.
+  if [ -n "$SAME" ] || [ -z "$HAD" ]; then
+    FOUND="$(verdict_on_file)"
+    if [ -n "$FOUND" ]; then
+      echo "claude-review-run: ${SHORT} was reviewed by the run this one waited for, so it is not reviewed again: ${FOUND} (${FINAL})" >&2
+      exit 0
+    fi
+  fi
+fi
+
+# This run's own files. The finished review is renamed over $FINAL in one step,
+# so two runs can never write into one file, whatever became of the lock.
+WORK="$FINAL.$$.tmp"
+OUT="$WORK"
+BODY="$WORK.body"         # the reviewer's raw reply; merged into $OUT below
+publish() { mv -f "$OUT" "$FINAL"; }
+# A run that was killed outright leaves its work files behind. Clear the ones
+# whose process is gone.
+for old in "$FINAL".*.tmp*; do
+  [ -e "$old" ] || continue
+  old_pid=${old#"$FINAL".}
+  old_pid=${old_pid%%.tmp*}
+  pid_gone "$old_pid" && rm -f "$old"
+done
 
 notify() {  # title, body — best-effort, cross-platform
   if command -v osascript >/dev/null 2>&1; then
@@ -247,6 +394,7 @@ record_history() {              # verdict — never changes review behavior
 
 if [ -n "${CLAUDE_REVIEW_DRY:-}" ]; then
   echo "_(dry run: would review ${SHORT} — no claude call made)_" >> "$OUT"
+  publish
   exit 0
 fi
 
@@ -287,7 +435,7 @@ if [ -d "$HINTS_DIR" ]; then
     # perl is the portable timeout: macOS ships no timeout(1). The command runs
     # in its own process group and the whole group is killed, because a child
     # left alive keeps the pipe open. A hung hint would otherwise hold the
-    # review lock until post-commit steals it.
+    # review lock until it is old enough to be taken over.
     hint_out="$(perl -e '$t = shift; $p = fork; if (!$p) { setpgrp(0, 0); exec @ARGV or exit 127 }
                          $SIG{ALRM} = sub { kill "KILL", -$p; exit 124 }; alarm $t; waitpid($p, 0)' \
                   "${CLAUDE_REVIEW_HINT_TIMEOUT:-60}" "$hint_cmd" "$REPO" "$SHA" 2>/dev/null </dev/null \
@@ -322,7 +470,7 @@ if claude -p "$PROMPT" \
      --permission-mode default \
      --allowedTools "Bash(git show:*),Bash(git diff:*),Bash(git log:*),Bash(git blame:*),Read,Glob,Grep" \
      >> "$BODY" 2>>"$OUT.err"; then
-  rm -f "$OUT.err"
+  rm -f "$OUT.err" "$FINAL.err"
 else
   # A failed review must not be able to look like a finished one. It could, and
   # did: an expired OAuth session on 2026-08-30 produced a "review ready"
@@ -342,9 +490,10 @@ else
     ERRLINE="$(grep -v '^[[:space:]]*$' "$BODY" 2>/dev/null | head -1 | cut -c1-160)"
   fi
   if [ -s "$OUT.err" ]; then
-    WHERE="see ${OUT}.err"
+    mv -f "$OUT.err" "$FINAL.err"
+    WHERE="see ${FINAL}.err"
   else
-    rm -f "$OUT.err"
+    rm -f "$OUT.err" "$FINAL.err"
     WHERE="reason above"
   fi
   # The reply is kept for the human, but a reply that got as far as "VERDICT:
@@ -360,6 +509,7 @@ else
   rm -f "$BODY"
   append_hints
   record_history FAILED
+  publish
   case "$ERRLINE" in
     *uthenticat*|*OAuth*|*oauth*|*"ogged out"*|*"og in"*)
       # Machine state, not a bad commit. Every later commit fails the same way
@@ -368,7 +518,7 @@ else
              "$(basename "$REPO") ${SHORT} was NOT reviewed. Run: claude auth login" ;;
     *)
       notify "Claude review FAILED" \
-             "$(basename "$REPO") ${SHORT} was NOT reviewed. ${ERRLINE:-see ${OUT}.err}" ;;
+             "$(basename "$REPO") ${SHORT} was NOT reviewed. ${ERRLINE:-see ${FINAL}.err}" ;;
   esac
   # nohup'd and disowned by post-commit, so this is invisible to git. It matters
   # when the script is run directly, including by its own test.
@@ -399,6 +549,7 @@ if [ "$VERDICT" = INVALID ]; then
   rm -f "$BODY"
   append_hints
   record_history INVALID
+  publish
   notify "Claude review INVALID — no verdict line" \
          "$(basename "$REPO") ${SHORT}: review text saved, but it cannot be read as PASS"
   exit 2
@@ -413,6 +564,7 @@ fi
 rm -f "$BODY"
 append_hints
 record_history "$VERDICT"
+publish
 
 if [ "$VERDICT" = PASS ]; then
   notify "Claude review" "$(basename "$REPO") ${SHORT}: looks good (VERDICT: PASS)"
