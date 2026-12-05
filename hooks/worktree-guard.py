@@ -932,17 +932,26 @@ def deny_reason_edit(others: list[dict], repo_dir: str, ld: Path, path: str, ctx
     return "\n".join(lines)
 
 
+# Run inside each submodule: prints one commit that no remote-tracking ref
+# reaches, the reflog included. Submodules are checked out detached, so a commit
+# made in one is often held by the reflog alone once the pin is checked out again.
+SUBMODULE_LOCAL_ONLY = "git rev-list -n 1 --all --reflog --not --remotes"
+
+
 def _deinit_safe_route(worktree: str, main: str, base: str) -> list[str]:
     """The worktree-removal route that leaves the shared config alone."""
     return [
         "If you are removing a worktree: `git worktree remove` refuses one with",
         "initialized submodules, and deinit does not change that. Instead:",
         "",
-        f"  git -C {worktree} status --porcelain      # must print nothing",
+        f"  git -C {worktree} status --porcelain --ignore-submodules=none      # must print nothing",
         f"  git -C {worktree} cherry {base} HEAD      # no '+' lines: every commit is in {base}",
+        f"  git -C {worktree} submodule foreach --quiet --recursive '{SUBMODULE_LOCAL_ONLY}'      # must print nothing",
         f"  git -C {main} worktree remove --force {worktree}",
         "",
-        "--force also discards uncommitted work, which is why both checks come first.",
+        "--force also discards uncommitted work and deletes each submodule's repository.",
+        "The third check lists a commit made in a submodule that no remote has, which a",
+        "clean status does not show. That is why all three checks come first.",
         "If the main checkout already shows '-' in `git submodule status`, re-register it:",
         "",
         f"  git -C {main} submodule init",
