@@ -62,9 +62,13 @@ teardown() { rm -rf "$TMP"; }
 _run() {                        # SHA_ARG overrides the sha passed to the runner
   PATH="$TMP/bin:$PATH" bash "$RUNNER" "$TMP/repo" "${SHA_ARG:-$SHA}" >/dev/null 2>"$TMP/stderr"
   RC=$?
+  ERR="$(cat "$TMP/stderr")"
+  _read
+}
+
+_read() {                       # what the run left behind
   MD="$(cat "$TMP/repo/.git/last-review.md" 2>/dev/null)"
   NOTE="$(cat "$NOTIFY_LOG")"
-  ERR="$(cat "$TMP/stderr")"
   # First non-blank line after the header (the header ends with the "> commit" line).
   FIRSTBODY="$(awk 'hdr && NF {print; exit} /^> commit/ {hdr=1}' "$TMP/repo/.git/last-review.md" 2>/dev/null)"
   # How many lines a naive consumer grep would match.
@@ -516,6 +520,263 @@ add_hint doc-path-check 'echo "hint line"'
 _history
 _run; _history
 _assert "a kept CHANGES review keeps its hints" "$(cat "$HFILE" 2>/dev/null)" "hint line" "history review file" 0
+teardown
+
+echo
+echo "claude-review-run.sh — one review at a time"
+
+# 2026-12-05: a run started by hand while the post-commit hook was reviewing the
+# same commit. A hand run took no lock, so both wrote last-review.md and its
+# .body file, and the file ended with VERDICT: PASS followed by VERDICT: INVALID
+# (the third time on record). The slow stub counts its calls and notes when two
+# of them are in flight together.
+SLOW='echo call >> "$TMP/calls"
+mkdir "$TMP/inflight" 2>/dev/null || echo overlap >> "$TMP/overlaps"
+sleep "${STUB_SLEEP:-1}"
+rmdir "$TMP/inflight" 2>/dev/null
+echo "VERDICT: PASS"'
+export CLAUDE_REVIEW_POLL=0.1   # how often a waiting run looks again
+
+run_bg() {                      # label, sha, [lock-dir] — a run in the background
+  ( PATH="$TMP/bin:$PATH" bash "$RUNNER" "$TMP/repo" "$2" ${3:+"$3"} >/dev/null 2>"$TMP/stderr.$1"
+    echo $? > "$TMP/rc.$1" ) &
+}
+wait_for() {                    # path — up to 10 s for it to appear
+  local i=0
+  while [ ! -e "$1" ] && [ "$i" -lt 100 ]; do sleep 0.1; i=$((i+1)); done
+  [ -e "$1" ]
+}
+second_commit() {
+  git -C "$TMP/repo" -c user.email=t@t -c user.name=t \
+      -c core.hooksPath="$TMP/nohooks" commit -q --allow-empty -m "second commit"
+  SHA2="$(git -C "$TMP/repo" rev-parse HEAD)"
+}
+expect() {                      # name, got, want
+  RC=0; _assert_eq "$1" "$2" "$3" "result" 0
+}
+calls()    { if [ -e "$TMP/calls" ]; then wc -l < "$TMP/calls" | tr -d ' '; else echo 0; fi; }
+overlaps() { if [ -e "$TMP/overlaps" ]; then echo overlap; else echo none; fi; }
+lock()     { echo "$TMP/repo/.git/claude-review.lock"; }
+held()     { if [ -e "$(lock)" ]; then echo held; else echo free; fi; }
+# What the runner leaves in the git dir, by name.
+left()     { ls -A "$TMP/repo/.git" | grep -E '^(last-review|claude-review)' | tr '\n' ' '; }
+dead_pid() { ( : ) & DEAD=$!; wait "$DEAD" 2>/dev/null; }
+owner()    { OWNER_PID="" OWNER_SHA=""; { read -r OWNER_PID OWNER_SHA < "$(lock)/owner"; } 2>/dev/null; return 0; }
+# A run that must not wait: give it 10 s, so a regression fails instead of hanging.
+run_soon() {                    # sha
+  run_bg soon "$1"
+  if wait_for "$TMP/rc.soon"; then RC="$(cat "$TMP/rc.soon")"; else RC=waited; fi
+  ERR="$(cat "$TMP/stderr.soon" 2>/dev/null)"
+  _read
+}
+
+setup "$SLOW"
+run_bg a "$SHA"; wait_for "$TMP/inflight"
+run_bg b "$SHA"; wait
+_read
+expect "a second run of the same commit leaves one verdict and one review" \
+  "$(cat "$TMP/rc.a")/$(cat "$TMP/rc.b")/$(calls)/$NVERDICT/$FIRSTBODY" "0/0/1/1/VERDICT: PASS $SHA"
+_assert "the run that waited says what it waited for" "$(cat "$TMP/stderr.b")" "already running" "stderr" 0
+_assert "the run that waited reports the verdict it found" "$(cat "$TMP/stderr.b")" "VERDICT: PASS $SHA" "stderr" 0
+expect "nothing but the review is left in the git dir" "$(left)" "last-review.md "
+teardown
+
+setup "$SLOW"
+second_commit
+run_bg a "$SHA"; wait_for "$TMP/inflight"
+run_bg b "$SHA2"; wait
+_read
+expect "a run for another commit waits its turn, then reviews" \
+  "$(cat "$TMP/rc.a")/$(cat "$TMP/rc.b")/$(calls)/$(overlaps)/$NVERDICT/$FIRSTBODY" "0/0/2/none/1/VERDICT: PASS $SHA2"
+teardown
+
+# The waiting run only reuses a finished verdict. A first review that ended
+# with none leaves the commit unreviewed, so the second run reviews it.
+setup 'n="$(cat "$TMP/calls" 2>/dev/null | wc -l | tr -d " ")"
+echo call >> "$TMP/calls"
+mkdir "$TMP/inflight" 2>/dev/null || echo overlap >> "$TMP/overlaps"
+sleep 1
+rmdir "$TMP/inflight" 2>/dev/null
+if [ "$n" = 0 ]; then echo "no verdict line here"; else echo "VERDICT: PASS"; fi'
+run_bg a "$SHA"; wait_for "$TMP/inflight"
+run_bg b "$SHA"; wait
+_read
+expect "a first review with no verdict is not reused" \
+  "$(cat "$TMP/rc.a")/$(cat "$TMP/rc.b")/$(calls)/$(overlaps)/$NVERDICT/$FIRSTBODY" "2/0/2/none/1/VERDICT: PASS $SHA"
+teardown
+
+# Each run writes its own files and swaps the finished review into place, so a
+# reader never sees half a review and the last one stays until the next is whole.
+setup "$SLOW"
+second_commit
+STUB_SLEEP=0 _run
+run_bg b "$SHA2"; wait_for "$TMP/inflight"
+MID="$(grep -c "^VERDICT: PASS $SHA\$" "$(dirname "$(lock)")/last-review.md")"
+wait
+_read
+expect "the last review stays readable until the next one is finished" "$MID/$FIRSTBODY" "1/VERDICT: PASS $SHA2"
+teardown
+
+setup 'echo "boom: model overloaded" >&2; exit 1'
+_run
+AFTER_FAIL="$(left)"
+printf '%s\n' '#!/usr/bin/env bash' 'echo "VERDICT: PASS"' > "$TMP/bin/claude"
+_run
+expect "a failed run leaves its error file, and the next good run clears it" \
+  "$AFTER_FAIL/$(left)" "last-review.md last-review.md.err /last-review.md "
+teardown
+
+setup 'echo "VERDICT: PASS"'
+dead_pid
+: > "$TMP/repo/.git/last-review.md.$DEAD.tmp"
+: > "$TMP/repo/.git/last-review.md.$DEAD.tmp.body"
+: > "$TMP/repo/.git/last-review.md.$$.tmp"
+_run
+expect "work files of a run that was killed are cleared, a live run's are kept" \
+  "$(left)" "last-review.md last-review.md.$$.tmp "
+teardown
+
+setup 'echo "VERDICT: PASS"'
+dead_pid
+mkdir "$(lock)"; echo "$DEAD $SHA" > "$(lock)/owner"
+run_soon "$SHA"
+expect "a lock whose process has exited is taken over" "$RC/$FIRSTBODY/$(held)" "0/VERDICT: PASS $SHA/free"
+teardown
+
+setup 'echo "VERDICT: PASS"'
+second_commit
+mkdir "$(lock)"; echo "$$ $SHA" > "$(lock)/owner"
+touch -t 202001010000 "$(lock)"
+run_soon "$SHA2"
+expect "a lock over 30 minutes old is taken over" "$RC/$FIRSTBODY/$(held)" "0/VERDICT: PASS $SHA2/free"
+teardown
+
+# This test's own shell stands in for a review that is still running.
+setup 'echo call >> "$TMP/calls"; echo "VERDICT: PASS"'
+second_commit
+mkdir "$(lock)"; echo "$$ $SHA" > "$(lock)/owner"
+run_bg b "$SHA2"; sleep 1
+EARLY="$(calls)"
+rm -f "$(lock)/owner"; rmdir "$(lock)"; wait
+_read
+expect "a run waits while a live review holds the lock" \
+  "$EARLY/$(cat "$TMP/rc.b")/$(calls)/$FIRSTBODY/$(held)" "0/0/1/VERDICT: PASS $SHA2/free"
+_assert "the wait names the process it is waiting for" "$(cat "$TMP/stderr.b")" "pid $$" "stderr" 0
+teardown
+
+# Two reruns of a commit that already had a verdict: the second sees from the
+# lock that the first is reviewing the same commit, and reports its verdict.
+setup "$SLOW"
+STUB_SLEEP=0 _run
+run_bg a "$SHA"; wait_for "$TMP/inflight"
+run_bg b "$SHA"; wait
+expect "a rerun queued behind a rerun of the same commit is not a third review" \
+  "$(cat "$TMP/rc.a")/$(cat "$TMP/rc.b")/$(calls)/$(overlaps)" "0/0/2/none"
+teardown
+
+# Running it by hand for a commit that already has a verdict asks for another
+# review. Waiting on some other commit's review does not cancel that.
+setup 'echo call >> "$TMP/calls"; echo "VERDICT: PASS"'
+second_commit
+SHA_ARG="$SHA2" _run
+mkdir "$(lock)"; echo "$$ $SHA" > "$(lock)/owner"
+run_bg b "$SHA2"; sleep 1
+rm -f "$(lock)/owner"; rmdir "$(lock)"; wait
+expect "a rerun asked for by hand still reviews after waiting on another commit" "$(cat "$TMP/rc.b")/$(calls)" "0/2"
+teardown
+
+# The hook makes the lock a moment before the run it starts names itself in it.
+# A waiting run may never see the name; the verdict that appears is enough.
+setup 'echo call >> "$TMP/calls"; echo "VERDICT: PASS"'
+mkdir "$(lock)"
+run_bg b "$SHA"; sleep 1
+printf '%s\n' "# stand-in for the review that was running" "" "VERDICT: PASS $SHA" > "$TMP/repo/.git/last-review.md"
+rmdir "$(lock)"; wait
+expect "a verdict that appears during the wait is reported, not repeated" "$(cat "$TMP/rc.b")/$(calls)" "0/0"
+_assert "and the run says which verdict it found" "$(cat "$TMP/stderr.b")" "VERDICT: PASS $SHA" "stderr" 0
+teardown
+
+# The hook makes the lock a moment before the run it starts names itself in it.
+setup 'echo call >> "$TMP/calls"; echo "VERDICT: PASS"'
+mkdir "$(lock)"
+run_bg b "$SHA"; sleep 1
+EARLY="$(calls)"
+rmdir "$(lock)"; wait
+expect "a new lock nobody has named yet is still held" "$EARLY/$(cat "$TMP/rc.b")/$(calls)" "0/0/1"
+teardown
+
+setup "$SLOW"
+mkdir "$(lock)"
+run_bg a "$SHA" "$(lock)"; wait_for "$TMP/inflight"
+owner
+if [ -n "$OWNER_PID" ] && kill -0 "$OWNER_PID" 2>/dev/null; then ALIVE=alive; else ALIVE=gone; fi
+wait
+expect "a run handed the hook's lock names itself in it and frees it at the end" \
+  "$ALIVE/$OWNER_SHA/$(cat "$TMP/rc.a")/$(held)" "alive/$SHA/0/free"
+teardown
+
+# Taken over while it ran (it was over 30 minutes old): the review it finishes
+# is still whole, and the lock now belongs to someone else.
+setup "$SLOW"
+run_bg a "$SHA"; wait_for "$TMP/inflight"
+echo "$$ taken-over" > "$(lock)/owner"
+wait
+_read
+expect "a run that lost its lock leaves the new holder's lock alone" \
+  "$(cat "$TMP/rc.a")/$NVERDICT/$FIRSTBODY/$(cat "$(lock)/owner" 2>/dev/null)" "0/1/VERDICT: PASS $SHA/$$ taken-over"
+teardown
+
+setup 'echo "VERDICT: PASS"'
+CLAUDE_REVIEW_DRY=1 _run
+expect "a dry run frees the lock and leaves only its stub" "$RC/$(held)/$(left)/$NVERDICT" "0/free/last-review.md /0"
+_assert "a dry run still says it was one" "$MD" "dry run" "last-review.md" 0
+teardown
+
+# No lock and no way to make one is not a review in progress: say so and stop.
+setup 'echo call >> "$TMP/calls"; echo "VERDICT: PASS"'
+chmod a-w "$TMP/repo/.git"
+run_soon "$SHA"
+chmod u+w "$TMP/repo/.git"
+expect "a git dir that cannot be written stops the run instead of waiting" "$RC/$(calls)" "1/0"
+RC=0; _assert "and the run says what it could not create" "$ERR" "cannot create" "stderr" 0
+teardown
+
+# Stopped midway (Ctrl-C, a kill): its work files go and its lock is freed, and
+# the review that was on file before is still the one on file.
+setup "$SLOW"
+second_commit
+STUB_SLEEP=0 _run
+run_bg a "$SHA2"; wait_for "$TMP/inflight"
+owner
+[ -n "$OWNER_PID" ] && kill "$OWNER_PID" 2>/dev/null
+wait
+_read
+expect "a run that is stopped cleans up and leaves the last review in place" \
+  "$(left)/$(held)/$FIRSTBODY" "last-review.md /free/VERDICT: PASS $SHA"
+teardown
+
+# --lock is how the hook takes the lock: one try, no waiting, the path on stdout.
+take() { GOT_LOCK="$(PATH="$TMP/bin:$PATH" bash "$RUNNER" --lock "$TMP/repo" 2>/dev/null)"; TOOK=$?; }
+setup 'echo "VERDICT: PASS"'
+take
+if [ -d "$GOT_LOCK" ] && [ "$GOT_LOCK" -ef "$(lock)" ]; then WHERE=lock; else WHERE="${GOT_LOCK:-nothing}"; fi
+expect "--lock takes a free lock and prints where it is" "$TOOK/$WHERE" "0/lock"
+take
+expect "--lock refuses a lock that is held" "$TOOK/${GOT_LOCK:-nothing}/$(held)" "1/nothing/held"
+echo "$$ $SHA" > "$(lock)/owner"
+take
+expect "--lock refuses a lock a live review holds" "$TOOK/$(cat "$(lock)/owner")" "1/$$ $SHA"
+# Process 1 always exists, and an ordinary user may not signal it. "May not
+# signal" must not read as "gone".
+echo "1 $SHA" > "$(lock)/owner"
+take
+expect "--lock refuses a lock held by a process it cannot signal" "$TOOK/$(cat "$(lock)/owner")" "1/1 $SHA"
+dead_pid; echo "$DEAD $SHA" > "$(lock)/owner"
+take
+expect "--lock takes over a lock whose process has exited" "$TOOK/$(held)/$(cat "$(lock)/owner" 2>/dev/null)" "0/held/"
+echo "$$ $SHA" > "$(lock)/owner"; touch -t 202001010000 "$(lock)"
+take
+expect "--lock takes over a lock over 30 minutes old" "$TOOK/$(held)/$(cat "$(lock)/owner" 2>/dev/null)" "0/held/"
 teardown
 
 echo

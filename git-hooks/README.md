@@ -155,10 +155,33 @@ Added 2026-10-21; before it the only machine-readable signal was a grep for the
 phrase "Looks good to me", so a review with findings and a review that ignored
 the format looked the same to every script downstream.
 
+## One review at a time
+
+Only one review runs in a checkout at a time; the main checkout and each linked
+worktree count separately. `<git-dir>/claude-review.lock` is the lock, and its
+`owner` file names the review that holds it as `<pid> <sha>`.
+
+- The hook never waits. A commit that lands while a review is running is
+  skipped, and the hook says so.
+- A run started by hand waits for the review that is running, then takes its
+  turn. If that review was of the same commit and ended `PASS` or `CHANGES`, the
+  hand run reports that verdict and exits 0 without reviewing again. So the
+  command above is safe to run straight after a commit, whether or not the hook
+  started a review of it.
+- A lock is taken over once the process it names has exited, or once it is over
+  30 minutes old.
+
+Each run writes its own work files and renames the finished review into place,
+so `last-review.md` is always one whole review with one `VERDICT:` line. While a
+review runs, the file still shows the previous one.
+
+Added 2026-12-05. Before it a run started by hand took no lock. One started
+while the hook was reviewing the same commit wrote into the same file, which
+ended with `VERDICT: PASS` followed by `VERDICT: INVALID`.
+
 ## Review history
 
-After writing the final `last-review.md` for every completed, non-dry review,
-the runner appends one row to
+After every completed, non-dry review, the runner appends one row to
 `${CLAUDE_REVIEW_HISTORY_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/claude-review}/history.tsv`.
 Set `CLAUDE_REVIEW_HISTORY_DIR` to keep this state elsewhere. There is no header:
 
@@ -213,7 +236,9 @@ than "Looks good to me" — including an auth failure — so on 2026-08-30
 twenty-four unreviewed commits looked exactly like reviewed ones for sixteen
 hours. If you touch `notify()`, the `claude` invocation or the prompt, run this.
 It also covers PASS, CHANGES, INVALID, FAILED, hints, repeated, dry-run, linked-worktree
-and unwritable-path history cases.
+and unwritable-path history cases, and the one-review-at-a-time lock: two runs
+started together, waiting, reusing a verdict, and taking over a lock whose run
+is gone.
 `RUNNER=<path> bash git-hooks/claude-review-run.test.sh` runs the same
 assertions against another copy of the runner.
 
@@ -223,7 +248,9 @@ assertions against another copy of the runner.
 bash git-hooks/post-commit.test.sh
 ```
 
-Stubs the reviewer and checks which commits start a review. It exists because
+Stubs the reviewer and checks which commits start a review, that a commit
+landing mid-review is skipped, and that the hook's review and a hand run of the
+same commit leave one verdict. It exists because
 `post-commit` let bash expand the `paths` globs against the files on disk, so
 deleting a watched file never matched once another file still matched the same
 glob (found 2026-11-30). `HOOK=<path>` runs the same assertions against another

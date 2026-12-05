@@ -22,8 +22,23 @@ printf "%s/*\n" "$TMP" > "$CLAUDE_REVIEW_ALLOW"
 HOOKS="$TMP/hooks"
 mkdir -p "$HOOKS"
 cp "$HOOK" "$HOOKS/post-commit"
-# Stub reviewer: the test only checks the trigger, never spends a review.
-printf '#!/bin/sh\n[ "$1" = --allowed ] && exit 0\nrmdir "$3" 2>/dev/null\nexit 0\n' > "$HOOKS/claude-review-run.sh"
+# Stub reviewer: the test only checks the trigger, never spends a review. It
+# answers --lock the way the real one does (busy while $HOOKS/busy exists) and
+# records the lock a started run was handed.
+cat > "$HOOKS/claude-review-run.sh" <<'STUB'
+#!/bin/sh
+here="$(dirname "$0")"
+[ "$1" = --allowed ] && exit 0
+if [ "$1" = --lock ]; then
+  [ -e "$here/busy" ] && exit 1
+  mkdir "$2/.git/claude-review.lock" 2>/dev/null || exit 1
+  echo "$2/.git/claude-review.lock"
+  exit 0
+fi
+echo "$3" > "$here/launched"
+rmdir "$3" 2>/dev/null
+exit 0
+STUB
 chmod +x "$HOOKS/post-commit" "$HOOKS/claude-review-run.sh"
 
 fails=0
@@ -98,6 +113,30 @@ g git -C "$r" -c core.hooksPath=/dev/null commit -q -m "disable"
 echo more >> "$r/rules/a.md"; g git -C "$r" add -A
 if commit_reviews "$r" "after disable"; then fail "a repo already disabled stays unreviewed"; else pass "a repo already disabled stays unreviewed"; fi
 
+# The runner owns the one-review-at-a-time lock; the hook asks it and obeys.
+r="$(new_repo busy)"
+echo more >> "$r/rules/a.md"; g git -C "$r" add -A
+: > "$HOOKS/busy"; rm -f "$HOOKS/launched"
+out="$(g git -C "$r" commit -q -m "lands mid-review" 2>&1)"
+sleep 1
+rm -f "$HOOKS/busy"
+if [[ "$out" == *"already running"* ]] && [[ "$out" != *"in background"* ]] && [ ! -e "$HOOKS/launched" ]; then
+  pass "a commit that lands while a review runs is skipped, and says so"
+else
+  fail "a commit that lands while a review runs is skipped, and says so"
+fi
+
+r="$(new_repo handed)"
+echo more >> "$r/rules/a.md"; g git -C "$r" add -A
+rm -f "$HOOKS/launched"
+g git -C "$r" commit -q -m "free" >/dev/null 2>&1
+sleep 1
+if [ "$(cat "$HOOKS/launched" 2>/dev/null)" = "$r/.git/claude-review.lock" ]; then
+  pass "the run the hook starts is handed the lock the runner gave it"
+else
+  fail "the run the hook starts is handed the lock the runner gave it"
+fi
+
 # Exercise the real permission check before the hook starts a background job.
 cp "$HERE/claude-review-run.sh" "$HOOKS/claude-review-run.sh"
 mkdir -p "$TMP/bin"
@@ -134,5 +173,31 @@ for deny in "$mine" "$TMP/min*" "$mine/"; do
   printf 'github.com/owner/*\n!%s\n' "$deny" > "$dots/allow.txt"
   if "$RUN" --allowed "$mine/sub" 2>/dev/null; then fail "denied folder covers its submodule ($deny)"; else pass "denied folder covers its submodule"; fi
 done
+
+# The hook's review and a run started by hand for the same commit. On
+# 2026-12-05 the hand run took no lock: both wrote last-review.md, and it ended
+# with VERDICT: PASS followed by VERDICT: INVALID. Real hook, real runner, a
+# slow stub in place of the reviewer.
+printf '%s/*\n' "$TMP" > "$TMP/allow-all"
+export CLAUDE_REVIEW_ALLOW="$TMP/allow-all"
+export CLAUDE_TEST_LOG="$TMP/calls" CLAUDE_REVIEW_HISTORY_DIR="$TMP/history"
+export CLAUDE_REVIEW_HINTS_DIR="$TMP/no-hints" CLAUDE_REVIEW_POLL=0.2
+printf '#!/bin/sh\necho call >> "$CLAUDE_TEST_LOG"\nsleep 2\necho "VERDICT: PASS"\n' > "$TMP/bin/claude"
+printf '#!/bin/sh\nexit 0\n' > "$TMP/bin/osascript"
+chmod +x "$TMP/bin/claude" "$TMP/bin/osascript"
+r="$(new_repo together)"
+echo more >> "$r/rules/a.md"; g git -C "$r" add -A
+out="$(g git -C "$r" commit -q -m "hook and hand" 2>&1)"
+sha="$(g git -C "$r" rev-parse HEAD)"
+# In the background with a 20 s limit, so a regression fails instead of hanging.
+( g "$HOOKS/claude-review-run.sh" "$r" "$sha" 2>"$TMP/hand.err"; echo $? > "$TMP/hand.rc" ) &
+i=0; while [ ! -e "$TMP/hand.rc" ] && [ "$i" -lt 200 ]; do sleep 0.1; i=$((i+1)); done
+rc="$(cat "$TMP/hand.rc" 2>/dev/null || echo waited)"
+got="$rc/$(wc -l < "$TMP/calls" | tr -d ' ')/$(grep -c '^VERDICT:' "$r/.git/last-review.md")/$(grep -c "^VERDICT: PASS $sha\$" "$r/.git/last-review.md")"
+if [[ "$out" == *"in background"* ]] && [ "$got" = "0/1/1/1" ] && [ ! -e "$r/.git/claude-review.lock" ]; then
+  pass "the hook's review and a hand run of the same commit leave one verdict"
+else
+  fail "the hook's review and a hand run of the same commit leave one verdict (got $got)"
+fi
 
 [ "$fails" -eq 0 ] && echo "all passed" || { echo "$fails failed"; exit 1; }
