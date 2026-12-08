@@ -1,0 +1,4 @@
+question_id,person,role,answer
+s01-should,senior-1,senior,B
+s01-would,senior-1,senior,B
+s01-rank,senior-1,senior,C>A>B

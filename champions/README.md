@@ -4,7 +4,7 @@ A shared library of **Claude Code skills and subagents** for AI Champions — an
 driving AI adoption inside a team, function, or company. Copy what you need into any
 project, repo, or Claude Project and go.
 
-**Inventory**: 9 skills, 5 subagents, 5 starter templates, 1 end-to-end migration example.
+**Inventory**: 12 skills, 5 subagents, 6 starter templates, 1 end-to-end migration example.
 
 This kit used to be its own repository, `ai-champions-kit`. It moved here on 2026-12-08 with
 its history; its first commit is dated 2026-11-07.
@@ -73,6 +73,7 @@ or `champion-specific`.
 | Role | Groups that matter | First skills to read |
 |---|---|---|
 | **Any Champion** | `universal`, `champion-specific` | `prompt-caching-starter`, `pii-guard`, `hallucination-scanner` |
+| **Team lead driving adoption** | `champion-specific` | `team-skill-library`, `decision-practice`, `ask-the-team-pilot` |
 | **Brand / Creative / Content** | `universal`, `champion-specific`, `content` | `voice-tone-auditor`, `doc-gap-reviewer` |
 | **Ops / Engineering / AI Ops** | `universal`, `champion-specific`, `code-adjacent` | `bootstrap-context`, `simplify-code`, `technical-writer` agent |
 | **Professional services / Customer success / Legal / People-ops** | `universal`, `champion-specific`, `content` | `doc-gap-reviewer`, `gpt-context-refresher` |
@@ -90,6 +91,20 @@ These themes recur across every AI Champions cohort I've seen, and each one maps
 - **"Saves hours per blog/email/case study"** → `voice-tone-auditor` + `doc-gap-reviewer` as a review pair
 - **"How are we scanning for hallucinations?"** → `hallucination-scanner` skill with citation verification
 - **"Integrating Make.com with Claude"** → `make-bridge` skill (patterns, prompt caching, structured output, error handling)
+
+## Enabling a team
+
+Three draft skills, added on 2026-12-08, take a team from its first shared skills to measured
+use. None of them has been run with a team yet. Treat them as methods to try.
+
+- **`team-skill-library`**: start a shared skill library from the team's three most-asked
+  questions, teach each skill in a walkthrough on a teammate's own work, and count reach and
+  contribution.
+- **`decision-practice`**: paper-first judgment scenarios that seniors calibrate before anyone
+  else sees them, a short intake, the L1 to L4 levels, and a development conversation instead
+  of a ranking. `spread_check.py` says which scenarios are ready.
+- **`ask-the-team-pilot`**: count how often the people everyone asks get interrupted, then pilot
+  an approved assistant against that baseline, with a midpoint review and a debrief.
 
 ## Contributing back
 

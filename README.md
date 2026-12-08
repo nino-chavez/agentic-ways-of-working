@@ -192,11 +192,11 @@ toolbox-page -o toolbox.html
 
 ## For AI Champions who don't code
 
-[`champions/`](champions/) holds 9 skills, 5 subagents and starter templates for the person
+[`champions/`](champions/) holds 12 skills, 5 subagents and starter templates for the person
 driving AI adoption on a team: checking outputs against sources, keeping personal data out of
-prompts, moving a Custom GPT to Claude Projects, keeping docs current. It was the separate
-`ai-champions-kit` repository until 2026-12-08 and came here with its history. It is not
-installed unless you ask:
+prompts, moving a Custom GPT to Claude Projects, keeping docs current, and enabling a team. It
+was the separate `ai-champions-kit` repository until 2026-12-08 and came here with its history.
+It is not installed unless you ask:
 
 ```bash
 ./install.sh --champions
