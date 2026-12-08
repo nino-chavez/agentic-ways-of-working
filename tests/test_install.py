@@ -267,6 +267,31 @@ class InstallTest(unittest.TestCase):
         self.uninstall(root=repo)
         self.assertEqual(self.outside_state(), before)
 
+    def test_champions_kit_is_opt_in_kept_and_removable(self):
+        self.install()
+        self.assertFalse((self.claude / "skills/pii-guard").exists())
+        self.assertFalse((self.claude / "agents").exists())
+        self.install("--champions")
+        self.assertTrue((self.claude / "skills/pii-guard/SKILL.md").is_file())
+        self.assertTrue((self.claude / "agents/technical-writer.md").is_file())
+        self.assertTrue((self.claude / "skills/ship/SKILL.md").is_file(), "the repo's own skills stay")
+        self.install()
+        self.assertTrue((self.claude / "skills/pii-guard/SKILL.md").is_file(), "a plain re-run keeps the choice")
+        self.install("--no-champions")
+        self.assertFalse((self.claude / "skills/pii-guard").exists())
+        self.assertFalse((self.claude / "agents/technical-writer.md").exists())
+        self.install("--champions")
+        self.uninstall()
+        self.assertFalse((self.claude / "skills/pii-guard").exists())
+
+    def test_champions_names_never_collide_with_the_repos_own(self):
+        own = {d.name for d in (ROOT / "skills").iterdir() if d.is_dir()}
+        theirs = {d.name for d in (ROOT / "champions/skills").iterdir() if d.is_dir()}
+        self.assertEqual(own & theirs, set())
+        for d in (ROOT / "champions/skills").iterdir():
+            if d.is_dir():
+                self.assertTrue((d / "SKILL.md").is_file(), d.name)
+
     def test_link_mode_says_what_git_pull_does(self):
         self.assertIn("git pull", self.install("--link"))
         self.assertTrue((self.claude / "skills/ship").is_symlink())
