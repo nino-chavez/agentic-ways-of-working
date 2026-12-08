@@ -89,7 +89,7 @@ In a Make scenario:
 3. HTTP module → Anthropic API (or AI Gateway)
 4. Parse result, route to system D
 
-Keep the Claude prompt cached (`skills/universal/prompt-caching-starter.md`) — scheduled
+Keep the Claude prompt cached (`skills/prompt-caching-starter/SKILL.md`) — scheduled
 jobs are the single best use case for caching.
 
 ## Monitoring

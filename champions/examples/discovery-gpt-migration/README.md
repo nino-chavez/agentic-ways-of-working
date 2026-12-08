@@ -15,11 +15,10 @@ You don't have to pick one. Many teams run both, use whichever tool the situatio
 
 ## Before you start
 
-Install the kit universal tier:
+Install the kit from a clone of `agentic-ways-of-working`:
 
 ```bash
-/path/to/ai-champions-kit/install.sh --tier universal
-/path/to/ai-champions-kit/install.sh --tier champion
+./install.sh --champions
 ```
 
 You'll use three skills during the migration:
@@ -120,7 +119,7 @@ All three are valid. The migration itself is the win — you now have a versione
 
 ## See also
 
-- `skills/universal/bootstrap-context.md`
-- `skills/champion-specific/gpt-context-refresher.md`
-- `skills/champion-specific/pii-guard.md`
-- `skills/champion-specific/hallucination-scanner.md`
+- `skills/bootstrap-context/SKILL.md`
+- `skills/gpt-context-refresher/SKILL.md`
+- `skills/pii-guard/SKILL.md`
+- `skills/hallucination-scanner/SKILL.md`

@@ -99,6 +99,6 @@ Migration guide:
 
 ## See also
 
-- `skills/champion-specific/hallucination-scanner.md` — run after drafting external-facing docs
-- `skills/content/doc-gap-reviewer.md` — run after drafting internal SOPs and specs
-- `skills/universal/bootstrap-context.md` — the CLAUDE.md starter this agent should read first
+- `skills/hallucination-scanner/SKILL.md` — run after drafting external-facing docs
+- `skills/doc-gap-reviewer/SKILL.md` — run after drafting internal SOPs and specs
+- `skills/bootstrap-context/SKILL.md` — the CLAUDE.md starter this agent should read first

@@ -115,5 +115,5 @@ input token cost and 2–3x on latency.
 
 ## See also
 
-- `skills/universal/bootstrap-context.md` — a good CLAUDE.md reduces the prompt you need
-- `skills/champion-specific/gpt-context-refresher.md` — for keeping large context docs fresh
+- `skills/bootstrap-context/SKILL.md` — a good CLAUDE.md reduces the prompt you need
+- `skills/gpt-context-refresher/SKILL.md` — for keeping large context docs fresh

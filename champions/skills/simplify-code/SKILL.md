@@ -1,5 +1,5 @@
 ---
-name: simplify
+name: simplify-code
 description: Reviews recently-changed code for unnecessary complexity, dead scaffolding, duplicated helpers, and premature abstraction — then fixes what it finds. Counters the natural entropy of AI-generated and vibe-coded codebases.
 tier: code-adjacent
 owner: your-team@your-org.example
@@ -115,4 +115,4 @@ Typecheck: PASS
 
 ## See also
 
-- `agents/code-adjacent/coding-standards-reviewer.md` — for convention compliance, separate from simplification
+- `agents/coding-standards-reviewer.md` — for convention compliance, separate from simplification

@@ -127,9 +127,9 @@ Ship it: <YES | WITH EDITS | NO>
 - Don't second-guess a deliberate brand choice recorded in the voice profile
 - Don't demand rewording just because a phrase is "boring" — boring is fine if it matches intent
 - Don't flag content that's out of scope for this review (image assets, layout, performance)
-- Don't substitute for accessibility review — see `agents/code-adjacent/accessibility-reviewer.md` if it exists in the installed kit
+- Don't substitute for an accessibility review
 
 ## See also
 
-- `agents/content/voice-tone-auditor.md` — brand fit (different lens, run in parallel)
-- `skills/content/doc-gap-reviewer.md` — document-level clarity (different lens, for prose not microcopy)
+- `agents/voice-tone-auditor.md` — brand fit (different lens, run in parallel)
+- `skills/doc-gap-reviewer/SKILL.md` — document-level clarity (different lens, for prose not microcopy)

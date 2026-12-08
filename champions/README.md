@@ -4,14 +4,17 @@ A shared library of **Claude Code skills and subagents** for AI Champions — an
 driving AI adoption inside a team, function, or company. Copy what you need into any
 project, repo, or Claude Project and go.
 
-**Inventory**: 10 skills, 5 subagents, 5 starter templates, 1 end-to-end migration example.
+**Inventory**: 9 skills, 5 subagents, 5 starter templates, 1 end-to-end migration example.
+
+This kit used to be its own repository, `ai-champions-kit`. It moved here on 2026-12-08 with
+its history; its first commit is dated 2026-11-07.
 
 ## What is a "skill" and what is a "subagent"?
 
 - A **skill** is an instructional markdown file Claude Code loads on demand. It teaches
   Claude how to do one specific thing well (e.g., run a PII scan, enable prompt caching,
-  audit brand voice). Skills live in `.claude/skills/` and become available as soon as
-  they're there.
+  audit brand voice). Each skill is a folder, `.claude/skills/<name>/SKILL.md`. Claude Code
+  only discovers skills in that shape.
 - A **subagent** is a delegated worker Claude Code can hand a scoped job to. Subagents
   run in their own context and report back — great for bounded tasks, independent reviews,
   or anything that would otherwise flood the main conversation with noise. They live in
@@ -24,61 +27,56 @@ subagents are immediately discoverable — no restart, no config.
 
 Anyone using Claude Code, Custom GPTs, Claude Projects, or building internal AI workflows —
 whether you're an engineer, a professional-services lead, a brand/marketing lead, or a
-non-coder in legal, people-ops, or revenue-ops. The kit is tiered so you only pull what's
+non-coder in legal, people-ops, or revenue-ops. Each skill names the group it serves, so you can pick what's
 relevant to your role.
 
 ## What's in the box
 
 ```
-ai-champions-kit/
-├── skills/
-│   ├── universal/            Always useful — start here
-│   ├── content/              Writing, voice, docs, reviews
-│   ├── code-adjacent/        For vibe-coders and engineers
-│   └── champion-specific/    Fills the gaps AI Champions repeatedly surface (PII, hallucinations, GPT context caps, doc drift, Make.com integration)
-├── agents/                   Delegated workers (same tiering)
-├── templates/                Starter files: CLAUDE.md, brand-voice, PII policy
-├── examples/                 Real migration patterns (e.g., Custom GPT → Claude Projects)
-└── install.sh                Copies selected tiers into your project's .claude/ directory
+champions/
+├── skills/        One folder per skill: <name>/SKILL.md. The `tier:` line in each says who it is for
+├── agents/        Delegated workers, one file each
+├── templates/     Starter files: CLAUDE.md, brand voice, PII policy, skill and agent templates
+└── examples/      Real migration patterns (e.g., Custom GPT → Claude Projects)
 ```
 
 ## Install
 
-Clone or download this repo, then from the target project directory:
+From a clone of `agentic-ways-of-working`:
 
 ```bash
-# Universal skills + agents only — best first step
-/path/to/ai-champions-kit/install.sh --tier universal
-
-# Add content tools (brand, creative, marketing, legal, people-ops)
-/path/to/ai-champions-kit/install.sh --tier content
-
-# Add code tools (ops, web dev, AI ops, anyone coding with AI)
-/path/to/ai-champions-kit/install.sh --tier code
-
-# Add Champion-specific gap-fillers (recommended for everyone)
-/path/to/ai-champions-kit/install.sh --tier champion
-
-# Everything
-/path/to/ai-champions-kit/install.sh --tier all
+./install.sh --champions --dry-run   # print the plan and change nothing
+./install.sh --champions             # add these skills and agents to your Claude Code setup
+./install.sh --no-champions          # take them out again
 ```
 
-The installer copies `.md` files into `./.claude/skills/` and `./.claude/agents/`. It never
-overwrites existing files without `--force`.
+This installs into your user-level Claude Code folder (`~/.claude/skills/` and
+`~/.claude/agents/`), alongside the repository's own skills. A plain `./install.sh` run later
+keeps your choice. A skill or agent of yours with the same name is backed up first, and
+`./uninstall.sh` puts it back.
+
+To use them in one project only, copy the folders you want instead:
+
+```bash
+mkdir -p .claude/skills .claude/agents
+cp -R /path/to/agentic-ways-of-working/champions/skills/pii-guard .claude/skills/
+cp /path/to/agentic-ways-of-working/champions/agents/technical-writer.md .claude/agents/
+```
+
+Templates are never installed. Copy the ones you need from `champions/templates/`.
 
 ## Start here by role
 
-Every row below is a list of tiers to install. Run the installer once per tier
-(`install.sh --tier <name>`), or install everything with `--tier all`.
+Each skill's `tier:` line says which group it serves: `universal`, `content`, `code-adjacent`
+or `champion-specific`.
 
-| Role | Tiers to install | First skills to read |
+| Role | Groups that matter | First skills to read |
 |---|---|---|
-| **Any Champion** | `universal`, `champion` | `prompt-caching-starter`, `pii-guard`, `hallucination-scanner` |
-| **Brand / Creative / Content** | `universal`, `champion`, `content` | `voice-tone-auditor`, `doc-gap-reviewer` |
-| **Ops / Engineering / AI Ops** | `universal`, `champion`, `code` | `bootstrap-context`, `simplify`, `technical-writer` agent |
-| **Professional services / Customer success / Legal / People-ops** | `universal`, `champion`, `content` | `doc-gap-reviewer`, `gpt-context-refresher` |
-| **Revenue-ops / Sales / Agency** | `universal`, `champion`, `content` | `gpt-context-refresher`, `hallucination-scanner` |
-| **Unsure / want everything** | `all` | start with `README.md` above, then pick |
+| **Any Champion** | `universal`, `champion-specific` | `prompt-caching-starter`, `pii-guard`, `hallucination-scanner` |
+| **Brand / Creative / Content** | `universal`, `champion-specific`, `content` | `voice-tone-auditor`, `doc-gap-reviewer` |
+| **Ops / Engineering / AI Ops** | `universal`, `champion-specific`, `code-adjacent` | `bootstrap-context`, `simplify-code`, `technical-writer` agent |
+| **Professional services / Customer success / Legal / People-ops** | `universal`, `champion-specific`, `content` | `doc-gap-reviewer`, `gpt-context-refresher` |
+| **Revenue-ops / Sales / Agency** | `universal`, `champion-specific`, `content` | `gpt-context-refresher`, `hallucination-scanner` |
 
 ## What this kit solves
 
@@ -95,9 +93,9 @@ These themes recur across every AI Champions cohort I've seen, and each one maps
 
 ## Contributing back
 
-If you build a skill or agent worth sharing, open a PR into the matching tier. Each file must include
-the frontmatter block shown in `templates/SKILL.template.md` so tooling can index it. See
-`CONTRIBUTING.md`.
+If you build a skill or agent worth sharing, open a PR that adds it under `champions/skills/` or
+`champions/agents/`. Each file must include the frontmatter block shown in
+`templates/SKILL.template.md` so tooling can index it. See `CONTRIBUTING.md`.
 
 ## Not in scope
 
@@ -107,4 +105,4 @@ the frontmatter block shown in `templates/SKILL.template.md` so tooling can inde
 
 ## License
 
-MIT. See `LICENSE`.
+MIT, under the repository's [`LICENSE`](../LICENSE).

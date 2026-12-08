@@ -97,7 +97,7 @@ system prompt fires every run. Enable it:
 ```
 
 For hourly+ schedules, use `"ttl": "1h"` inside `cache_control` to keep the cache warm
-between runs. See `skills/universal/prompt-caching-starter.md` for the full pattern.
+between runs. See `skills/prompt-caching-starter/SKILL.md` for the full pattern.
 
 ### Structured output (critical for Make)
 
@@ -193,6 +193,6 @@ For every Make scenario with a Claude step:
 
 ## See also
 
-- `skills/universal/prompt-caching-starter.md` — always enable caching on scheduled jobs
-- `skills/universal/schedule-recurring.md` — decision guide for Make vs. Claude Code /loop vs. /schedule
-- `skills/champion-specific/pii-guard.md` — run on data before it enters a Claude prompt
+- `skills/prompt-caching-starter/SKILL.md` — always enable caching on scheduled jobs
+- `skills/schedule-recurring/SKILL.md` — decision guide for Make vs. Claude Code /loop vs. /schedule
+- `skills/pii-guard/SKILL.md` — run on data before it enters a Claude prompt

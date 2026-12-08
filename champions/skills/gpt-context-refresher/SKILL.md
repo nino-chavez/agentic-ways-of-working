@@ -131,7 +131,7 @@ answering with stale data.
 
 ## See also
 
-- `skills/universal/prompt-caching-starter.md` — large consolidated files are the best
+- `skills/prompt-caching-starter/SKILL.md` — large consolidated files are the best
   possible input for prompt caching
-- `skills/champion-specific/hallucination-scanner.md` — verify the bot's answers still
+- `skills/hallucination-scanner/SKILL.md` — verify the bot's answers still
   map to the refreshed source after consolidation

@@ -343,6 +343,11 @@ def install(args):
 
     plan = [(d, CLAUDE / "skills" / d.name, False) for d in sorted((REPO / "skills").iterdir()) if d.is_dir()]
     plan += [(f, CLAUDE / "commands" / f.name, False) for f in sorted((REPO / "commands").iterdir()) if f.is_file()]
+    champions = run.manifest.get("champions", False) if args.champions is None else args.champions
+    if champions:  # the AI Champions kit: opt-in, and a plain re-run keeps the choice
+        plan += [(d, CLAUDE / "skills" / d.name, False) for d in sorted((REPO / "champions/skills").iterdir()) if d.is_dir()]
+        plan += [(f, CLAUDE / "agents" / f.name, False) for f in sorted((REPO / "champions/agents").iterdir())
+                 if f.is_file() and f.suffix == ".md"]
     plan += [(f, BIN / f.name, True) for f in sorted((REPO / "bin").iterdir()) if f.is_file()]
     plan += [(REPO / "hooks" / f"{n}.py", CLAUDE / "hooks" / f"{n}.py", False) for n in hooks if n in HOOKS]
     if STATUSLINE in hooks and ("statusLine" not in settings or registered(settings, STATUSLINE)):
@@ -358,7 +363,7 @@ def install(args):
     # So new files land before they are registered, and old ones leave after.
     for src, dest, shared in plan:
         run.place(src, dest, shared)
-    run.manifest.update(hooks=sorted({*hooks, *had}), reap=reap)
+    run.manifest.update(hooks=sorted({*hooks, *had}), reap=reap, champions=champions)
     run.save()
     run.write_settings(settings, after)
     wanted = {str(dest) for _, dest, _ in plan}
@@ -406,6 +411,9 @@ def main():
     how = inst.add_mutually_exclusive_group()
     how.add_argument("--copy", action="store_true", help="copy files (the default)")
     how.add_argument("--link", action="store_true", help="link to this checkout, so git pull changes what runs")
+    inst.add_argument("--champions", action=argparse.BooleanOptionalAction, default=None,
+                      help="add (or with --no-champions, remove) the AI Champions skills and agents in champions/. "
+                           "Left out: keep what is on now")
     inst.add_argument("--dry-run", action="store_true", help="print the plan and change nothing")
     un = sub.add_parser("uninstall", prog="uninstall.sh")
     un.add_argument("--dry-run", action="store_true", help="print the plan and change nothing")

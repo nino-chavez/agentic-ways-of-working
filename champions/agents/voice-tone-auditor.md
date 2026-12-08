@@ -126,5 +126,5 @@ Ready to publish: <YES | WITH EDITS | NO>
 ## See also
 
 - `templates/voice-profile.template.md` — start here if the team hasn't made one
-- `skills/content/doc-gap-reviewer.md` — different lens (clarity), run in parallel
-- `skills/champion-specific/hallucination-scanner.md` — different lens (accuracy), run in parallel
+- `skills/doc-gap-reviewer/SKILL.md` — different lens (clarity), run in parallel
+- `skills/hallucination-scanner/SKILL.md` — different lens (accuracy), run in parallel

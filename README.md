@@ -97,6 +97,7 @@ The portable preferences snapshot is [`principles/working-style.md`](principles/
 principles/working-style.md   The canonical doc. Harness-agnostic. Start here.
 adapters/                     Thin pointers: CLAUDE.md, AGENTS.md, GEMINI.md
 skills/                       The methodology suite (see below)
+champions/                    Skills and agents for people leading AI adoption who don't code (opt-in)
 commands/campsite.md          /campsite — toggle the north-star working stance
 commands/unbacked.md          /unbacked — which extensions no git repository tracks
 hooks/                        anti-hesitation, campsite, blueprint-session-start, worktree-guard, read-guard,
@@ -187,6 +188,20 @@ seen https://youtu.be/AbCdEfGhIjK
 ```bash
 toolbox-page -o toolbox.html
 ```
+
+## For AI Champions who don't code
+
+[`champions/`](champions/) holds 9 skills, 5 subagents and starter templates for the person
+driving AI adoption on a team: checking outputs against sources, keeping personal data out of
+prompts, moving a Custom GPT to Claude Projects, keeping docs current. It was the separate
+`ai-champions-kit` repository until 2026-12-08 and came here with its history. It is not
+installed unless you ask:
+
+```bash
+./install.sh --champions
+```
+
+[`champions/README.md`](champions/README.md) says which skills to read first for each role.
 
 ## In practice
 

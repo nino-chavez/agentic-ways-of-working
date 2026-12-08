@@ -9,14 +9,15 @@
 
 ## Before you open a PR
 
-1. **Use the templates.** Every new skill must use the frontmatter in
-   `templates/SKILL.template.md`; every new agent uses `templates/AGENT.template.md`.
-2. **Pick the right tier.** The kit's tiers are audience-based:
+1. **Use the templates.** Every new skill is a folder, `champions/skills/<name>/SKILL.md`, and
+   must use the frontmatter in `templates/SKILL.template.md`; every new agent is one file in
+   `champions/agents/` and uses `templates/AGENT.template.md`.
+2. **Pick the right tier.** Set the `tier:` line by audience:
    - `universal` — relevant to every Champion
    - `content` — writers, editors, marketers, brand
    - `code-adjacent` — anyone editing code
    - `champion-specific` — fills a gap surfaced in real-world Champion work
-3. **Read the neighbors.** Skim 2–3 existing files in the target tier. Match the
+3. **Read the neighbors.** Skim 2–3 existing files with the same tier. Match the
    heading style, voice, and structure. Don't introduce a new shape.
 4. **Write the "Intent" section first.** If you can't explain *why* this skill should
    exist in 3–5 sentences, it probably shouldn't yet.
