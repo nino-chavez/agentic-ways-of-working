@@ -116,6 +116,7 @@ tools/token-audit.py          Measure where your sessions actually spend tokens
 statusline.py                 Context-usage statusline — the /clear signal
 docs/                         Analysis & essays — a working day, automation break-even, token audit,
                               session retention, substrate convergence
+playbooks/                    Processes for delivery work with agents: discovery, review, delegation, adoption
 install.sh, uninstall.sh      Copy it into ~/.claude and ~/.local/bin, turn on the hooks you name, and undo all of it
 ```
 
