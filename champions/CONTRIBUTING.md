@@ -5,13 +5,13 @@
 - Your team built a skill or agent that would help other Champions
 - You hit a gap in the kit and built the fix locally — let's share it
 - You found a bug, unclear instruction, or out-of-date reference
-- You want to add a real-world example under `examples/`
+- You want to add a real-world example under `champions/examples/`
 
 ## Before you open a PR
 
 1. **Use the templates.** Every new skill is a folder, `champions/skills/<name>/SKILL.md`, and
-   must use the frontmatter in `templates/SKILL.template.md`; every new agent is one file in
-   `champions/agents/` and uses `templates/AGENT.template.md`.
+   must use the frontmatter in `champions/templates/SKILL.template.md`; every new agent is one file in
+   `champions/agents/` and uses `champions/templates/AGENT.template.md`.
 2. **Pick the right tier.** Set the `tier:` line by audience:
    - `universal` — relevant to every Champion
    - `content` — writers, editors, marketers, brand

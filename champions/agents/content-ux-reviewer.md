@@ -131,5 +131,5 @@ Ship it: <YES | WITH EDITS | NO>
 
 ## See also
 
-- `agents/voice-tone-auditor.md` — brand fit (different lens, run in parallel)
-- `skills/doc-gap-reviewer/SKILL.md` — document-level clarity (different lens, for prose not microcopy)
+- `champions/agents/voice-tone-auditor.md` — brand fit (different lens, run in parallel)
+- `champions/skills/doc-gap-reviewer/SKILL.md` — document-level clarity (different lens, for prose not microcopy)

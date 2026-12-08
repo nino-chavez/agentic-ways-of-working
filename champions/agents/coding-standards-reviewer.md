@@ -134,5 +134,5 @@ Ready to commit: NO — address the 2 blocking items.
 
 ## See also
 
-- `skills/simplify-code/SKILL.md` — run in parallel; different concern (complexity vs. convention)
-- `skills/bootstrap-context/SKILL.md` — if the project has no `CLAUDE.md`, start there
+- `champions/skills/simplify-code/SKILL.md` — run in parallel; different concern (complexity vs. convention)
+- `champions/skills/bootstrap-context/SKILL.md` — if the project has no `CLAUDE.md`, start there

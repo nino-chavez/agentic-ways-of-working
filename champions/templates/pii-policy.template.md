@@ -1,7 +1,7 @@
 # PII / data handling policy — [Your team]
 
 Adapt this to your team and confirm with Legal / GRC before publishing.
-`skills/pii-guard/SKILL.md` will reference this file when scanning content.
+`champions/skills/pii-guard/SKILL.md` will reference this file when scanning content.
 
 ## Tiers
 

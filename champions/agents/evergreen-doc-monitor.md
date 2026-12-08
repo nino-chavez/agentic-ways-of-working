@@ -154,6 +154,6 @@ Hand-off plan:
 
 ## See also
 
-- `agents/technical-writer.md` — the paired agent that executes the fixes
-- `skills/doc-gap-reviewer/SKILL.md` — for in-doc quality (different lens)
-- `skills/gpt-context-refresher/SKILL.md` — for doc-heavy bots that consume these docs
+- `champions/agents/technical-writer.md` — the paired agent that executes the fixes
+- `champions/skills/doc-gap-reviewer/SKILL.md` — for in-doc quality (different lens)
+- `champions/skills/gpt-context-refresher/SKILL.md` — for doc-heavy bots that consume these docs

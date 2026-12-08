@@ -17,7 +17,7 @@ is AI-assisted. A generic LLM output has a recognizable register (hedging, empty
 "delve into", "tapestry of"), and it doesn't match how any specific team actually sounds.
 
 This agent audits any piece of writing against *your team's* voice profile — not a
-generic rubric. You supply the profile via `templates/voice-profile.template.md`; this
+generic rubric. You supply the profile via `champions/templates/voice-profile.template.md`; this
 agent is the enforcer.
 
 ## Activation triggers
@@ -125,6 +125,6 @@ Ready to publish: <YES | WITH EDITS | NO>
 
 ## See also
 
-- `templates/voice-profile.template.md` — start here if the team hasn't made one
-- `skills/doc-gap-reviewer/SKILL.md` — different lens (clarity), run in parallel
-- `skills/hallucination-scanner/SKILL.md` — different lens (accuracy), run in parallel
+- `champions/templates/voice-profile.template.md` — start here if the team hasn't made one
+- `champions/skills/doc-gap-reviewer/SKILL.md` — different lens (clarity), run in parallel
+- `champions/skills/hallucination-scanner/SKILL.md` — different lens (accuracy), run in parallel

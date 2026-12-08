@@ -119,7 +119,7 @@ All three are valid. The migration itself is the win — you now have a versione
 
 ## See also
 
-- `skills/bootstrap-context/SKILL.md`
-- `skills/gpt-context-refresher/SKILL.md`
-- `skills/pii-guard/SKILL.md`
-- `skills/hallucination-scanner/SKILL.md`
+- `champions/skills/bootstrap-context/SKILL.md`
+- `champions/skills/gpt-context-refresher/SKILL.md`
+- `champions/skills/pii-guard/SKILL.md`
+- `champions/skills/hallucination-scanner/SKILL.md`

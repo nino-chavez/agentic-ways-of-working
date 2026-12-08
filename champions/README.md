@@ -95,11 +95,11 @@ These themes recur across every AI Champions cohort I've seen, and each one maps
 
 If you build a skill or agent worth sharing, open a PR that adds it under `champions/skills/` or
 `champions/agents/`. Each file must include the frontmatter block shown in
-`templates/SKILL.template.md` so tooling can index it. See `CONTRIBUTING.md`.
+`champions/templates/SKILL.template.md` so tooling can index it. See `CONTRIBUTING.md`.
 
 ## Not in scope
 
-- Your organization's specific brand voice. Use `templates/voice-profile.template.md` to make your own.
+- Your organization's specific brand voice. Use `champions/templates/voice-profile.template.md` to make your own.
 - Replacements for your org's AI governance policies. This kit assumes you follow them.
 - Make.com, Zapier, or NotebookLM wiring — those live in their respective tools. The kit's `make-bridge` skill documents the handoff pattern only.
 

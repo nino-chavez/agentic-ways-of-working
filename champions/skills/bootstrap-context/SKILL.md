@@ -28,7 +28,7 @@ cause is a thin or sprawling system prompt, not the tool itself.
 
 ### 1. Start from the template
 
-Copy `templates/CLAUDE.md.template` into the target location:
+Copy `champions/templates/CLAUDE.md.template` into the target location:
 
 - Claude Code repo: `./CLAUDE.md` at the repo root
 - Claude Project: paste into the Project Instructions field

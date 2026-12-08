@@ -123,5 +123,5 @@ with each finding.
 
 ## See also
 
-- `agents/content-ux-reviewer.md` — after you've fixed hallucinations, run a UX/conversion pass
-- `skills/doc-gap-reviewer/SKILL.md` — for gaps, ambiguity, and inconsistency (not pure fact errors)
+- `champions/agents/content-ux-reviewer.md` — after you've fixed hallucinations, run a UX/conversion pass
+- `champions/skills/doc-gap-reviewer/SKILL.md` — for gaps, ambiguity, and inconsistency (not pure fact errors)

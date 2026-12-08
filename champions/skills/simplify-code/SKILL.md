@@ -115,4 +115,4 @@ Typecheck: PASS
 
 ## See also
 
-- `agents/coding-standards-reviewer.md` — for convention compliance, separate from simplification
+- `champions/agents/coding-standards-reviewer.md` — for convention compliance, separate from simplification

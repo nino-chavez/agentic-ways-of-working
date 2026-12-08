@@ -16,7 +16,7 @@ legal, and revenue-ops teams.
 
 This skill gives you a one-shot scan you can run on any content before it goes into a
 Custom GPT, Claude Project, NotebookLM, or anywhere else. It pairs with
-`templates/pii-policy.template.md` — if your team hasn't adopted a tiered policy yet,
+`champions/templates/pii-policy.template.md` — if your team hasn't adopted a tiered policy yet,
 start there first.
 
 ## When to use
@@ -34,7 +34,7 @@ Claude: when this skill is invoked on a piece of content, do the following.
 
 ### 1. Classify the content against a four-tier policy
 
-Reference `templates/pii-policy.template.md` if the calling project has it. Otherwise
+Reference `champions/templates/pii-policy.template.md` if the calling project has it. Otherwise
 fall back to:
 
 - **Tier 0 — Public**: safe anywhere

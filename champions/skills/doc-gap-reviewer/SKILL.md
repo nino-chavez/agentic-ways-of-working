@@ -120,6 +120,6 @@ A Doc Gap Review, in the exact format above. The "Ready to send" line must be YE
 
 ## See also
 
-- `skills/hallucination-scanner/SKILL.md` — for factual verification against sources
-- `agents/content-ux-reviewer.md` — for conversion/UX effectiveness (different lens)
-- `agents/voice-tone-auditor.md` — for brand voice fit (different lens again)
+- `champions/skills/hallucination-scanner/SKILL.md` — for factual verification against sources
+- `champions/agents/content-ux-reviewer.md` — for conversion/UX effectiveness (different lens)
+- `champions/agents/voice-tone-auditor.md` — for brand voice fit (different lens again)
