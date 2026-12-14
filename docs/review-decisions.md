@@ -63,6 +63,16 @@ Recommendations and preselected controls are proposals. Silence leaves the item
 open. A partial reply resolves only the identified items. If a reply's mapping
 is ambiguous, clarify that mapping without repeating the whole interview.
 
+Number the items and letter each item's options, with the recommendation as
+option A, so a person can answer in a few characters. State the short form once
+at the top of the sheet: "3B" accepts the recommendation for every item before
+3, picks option B for item 3, and leaves the items after 3 open. "3" alone
+accepts the recommendations up to and including item 3. Several picks can share
+a reply ("2C 5B"); each accepts the recommendations of the items before it that
+no other pick names. Echo how you read the reply, item by item, before acting
+on it. A reply that does not fit the form is an ordinary answer, mapped as
+above.
+
 Keep the original answer when the basis changes. Mark the affected item as
 needing revalidation, explain the change, and ask only if the change could alter
 the answer. Unaffected decisions remain settled. Do not silently apply an old
