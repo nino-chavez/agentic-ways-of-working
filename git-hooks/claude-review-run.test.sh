@@ -505,6 +505,34 @@ if [[ "$MD" == *"Hints given"* || "$(cat "$PROMPT_LOG")" == *"Deterministic chec
 _assert_eq "silent, failing or non-executable hints add nothing" "$GOT" none "hint section" 0
 teardown
 
+echo
+echo "claude-review-run.sh — reviewer settings, finding proof, change size"
+
+# The reviewer must load only user settings: a reviewed repo's allow rules
+# reached it before (a review ran npm in the photography repo).
+setup 'printf "%s\n" "$@" > "$TMP/args.log"; echo "VERDICT: PASS"; exit 0'
+_run
+_assert "the reviewer loads only user settings" "$(tr '\n' ' ' < "$TMP/args.log")" "--setting-sources user " "claude args" 0
+teardown
+
+setup "$STUB_LOG_PROMPT"
+_run
+_assert "each finding must say how a user or caller hits it" "$(cat "$PROMPT_LOG")" "how a user or caller would actually" "prompt" 0
+teardown
+
+setup "$STUB_LOG_PROMPT"
+mkdir -p "$TMP/repo/src" "$TMP/repo/tests"
+printf 'a\nb\nc\n' > "$TMP/repo/src/app.py"
+printf 'x\n' > "$TMP/repo/tests/app_test.py"
+printf 'y\n' > "$TMP/repo/src/util.spec.ts"
+printf '\000\001' > "$TMP/repo/logo.bin"
+git -C "$TMP/repo" add -A
+git -C "$TMP/repo" -c user.email=t@t -c user.name=t -c core.hooksPath="$TMP/nohooks" commit -q -m "add app"
+SHA="$(git -C "$TMP/repo" rev-parse HEAD)"
+_run
+_assert "the prompt splits size into production and test lines" "$(cat "$PROMPT_LOG")" "Size: 3 production lines and 2 test lines changed" "prompt" 0
+teardown
+
 setup "$STUB_LOG_PROMPT"
 add_hint slow 'echo early; sleep 20; echo late'
 add_hint fast 'echo fast-hint'

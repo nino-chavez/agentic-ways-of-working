@@ -236,7 +236,9 @@ than "Looks good to me" — including an auth failure — so on 2026-08-30
 twenty-four unreviewed commits looked exactly like reviewed ones for sixteen
 hours. If you touch `notify()`, the `claude` invocation or the prompt, run this.
 It also covers PASS, CHANGES, INVALID, FAILED, hints, repeated, dry-run, linked-worktree
-and unwritable-path history cases, and the one-review-at-a-time lock: two runs
+and unwritable-path history cases, that the reviewer loads only user settings,
+that the prompt asks each finding for how a user hits it and carries the change
+size split into production and test lines, and the one-review-at-a-time lock: two runs
 started together, waiting, reusing a verdict, and taking over a lock whose run
 is gone.
 `RUNNER=<path> bash git-hooks/claude-review-run.test.sh` runs the same
