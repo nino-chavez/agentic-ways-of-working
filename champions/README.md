@@ -4,7 +4,7 @@ A shared library of **Claude Code skills and subagents** for AI Champions — an
 driving AI adoption inside a team, function, or company. Copy what you need into any
 project, repo, or Claude Project and go.
 
-**Inventory**: 12 skills, 5 subagents, 6 starter templates, 1 end-to-end migration example.
+**Inventory**: 12 skills, 5 subagents, 6 starter templates, 1 migration example and 1 blind review workshop.
 
 This kit used to be its own repository, `ai-champions-kit`. It moved here on 2026-12-08 with
 its history; its first commit is dated 2026-11-07.
@@ -105,6 +105,8 @@ use. None of them has been run with a team yet. Treat them as methods to try.
   of a ranking. `spread_check.py` says which scenarios are ready.
 - **`ask-the-team-pilot`**: count how often the people everyone asks get interrupted, then pilot
   an approved assistant against that baseline, with a midpoint review and a debrief.
+
+Try the [blind decision review](examples/decision-review/README.md) with two reviewers. The fictional case, common prompt and facilitator notes work without software.
 
 ## Contributing back
 
