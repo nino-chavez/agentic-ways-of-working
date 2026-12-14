@@ -398,11 +398,22 @@ if [ -n "${CLAUDE_REVIEW_DRY:-}" ]; then
   exit 0
 fi
 
+# Size of the change, split into production and test lines, so the reviewer
+# can say when a commit is much larger than its subject needs or changes code
+# with no test beside it. Binary files ("-" in numstat) are not counted.
+SIZE_LINE="$(git -C "$REPO" show --numstat --format= "$SHA" 2>/dev/null | awk -F'\t' '
+  $1 == "-" { next }
+  { n = $1 + $2
+    if ($3 ~ /(^|\/)(tests?|__tests__|spec)\// || $3 ~ /[._-](test|spec)\.[^\/]*$/ || $3 ~ /(^|\/)test_[^\/]*$/) t += n
+    else p += n }
+  END { printf "%d production lines and %d test lines changed (added plus removed)", p, t }')"
+
 read -r -d '' PROMPT <<EOF || true
 Review a single git commit in the repository "$(basename "$REPO")".
 
 Commit: $SHA
 Subject: $SUBJECT
+Size: $SIZE_LINE
 
 Run \`git show $SHA\` to see the full diff. Read surrounding files for context as needed.
 
@@ -414,6 +425,11 @@ Focus only on issues that meaningfully affect correctness or safety:
 
 Ignore style nits, formatting, and anything with no real impact.
 Cite findings as file:line. Be specific and concise.
+For each finding, add one sentence saying how a user or caller would actually
+hit it. If you cannot name one, leave the finding out.
+If the size above is far larger than the subject needs, or production code
+changed with no test change where a test belongs, say so only when it hides a
+real defect.
 
 The very first line of your reply must be exactly one of these two lines, with
 nothing before it:
@@ -466,7 +482,14 @@ append_hints() {               # keep what the reviewer was told, after its repl
 }
 
 : > "$BODY"
+# --setting-sources user: load only the user's own settings, never the
+# reviewed repo's .claude/settings*.json. Without it a repo's allow rules
+# (`npm run *`, `git commit *`) reached the reviewer: the review of commit ef14301 in
+# the photography repo ran `npm run reader:check:gallery`. A planted
+# `Bash(touch:*)` allow in .claude/settings.local.json created the file
+# without this flag and was refused with it (claude -p, 2026-12-14).
 if claude -p "$PROMPT" \
+     --setting-sources user \
      --permission-mode default \
      --allowedTools "Bash(git show:*),Bash(git diff:*),Bash(git log:*),Bash(git blame:*),Read,Glob,Grep" \
      >> "$BODY" 2>>"$OUT.err"; then
