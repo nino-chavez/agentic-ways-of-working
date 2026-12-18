@@ -77,7 +77,7 @@ Scripts the agent app runs by itself, at an event such as a tool call.
 | Name | What it does |
 |---|---|
 | `anti-hesitation.py` | Stop hook — catches end-of-turn hesitation in the assistant response. |
-| `blueprint-session-start.py` | SessionStart hook — inject Blueprint canonical methodology into a fresh session. |
+| `blueprint-session-start.py` | SessionStart hook — send a Blueprint initiative's start brief to a fresh session. |
 | `campsite.py` | UserPromptSubmit hook — inject Campsite Mode directive when enabled. |
 | `connector-reaper.py` | Connector reaper — audits and reaps orphaned MCP connector processes. |
 | `output-trim.py` | Output trim — cut oversized Bash output before the model sees it. |
