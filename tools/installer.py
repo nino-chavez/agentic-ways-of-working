@@ -37,7 +37,7 @@ JUNK = ("__pycache__", ".DS_Store")
 
 # name: (what it does, [(event, arguments, timeout in seconds, tool matcher)])
 HOOKS = {
-    "blueprint-session-start": ("loads a Blueprint project's context when a session starts",
+    "blueprint-session-start": ("sends a Blueprint project's start brief when a session starts",
                                 [("SessionStart", "", 10, "")]),
     "anti-hesitation": ("bounces a turn that ends by asking permission to continue", [("Stop", "", 5, "")]),
     "campsite": ("reminds the agent when campsite mode is on for a project", [("UserPromptSubmit", "", 3, "")]),
